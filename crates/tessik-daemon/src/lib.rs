@@ -8,6 +8,8 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use clap::Parser;
@@ -18,14 +20,23 @@ use tessik_protocol::{
     write_frame,
 };
 use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tracing::Instrument;
 
 /// How long in-flight connection tasks may keep running once shutdown begins.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Most requests one connection may have in flight at a time.
+///
+/// The same value bounds the response queue feeding the connection writer, so
+/// a slow client applies backpressure to its own reader instead of buffering
+/// unbounded work.
+const MAX_IN_FLIGHT: usize = 128;
 
 /// Command-line arguments for the `tessikd` daemon.
 #[derive(Debug, Parser)]
@@ -253,10 +264,19 @@ async fn remove_socket(path: &Path) -> Result<(), DaemonError> {
 }
 
 /// Serves one client until it disconnects or the connection fails.
+///
+/// The read half stays on this task and never writes; one writer task owns the
+/// write half and drains a bounded queue of responses. Known non-handshake
+/// methods are dispatched on their own tasks, each holding one in-flight
+/// permit, so a connection can pipeline requests while responses are written
+/// as they complete and correlated by id.
 async fn serve_connection(stream: UnixStream) {
-    let (read_half, mut write_half) = stream.into_split();
+    let (read_half, write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
-    let mut negotiated = false;
+    let (responses, queued) = mpsc::channel::<Response>(MAX_IN_FLIGHT);
+    let writer = tokio::spawn(write_responses(write_half, queued));
+    let negotiated = Arc::new(AtomicBool::new(false));
+    let permits = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
 
     loop {
         let frame = match read_frame(&mut reader).await {
@@ -270,7 +290,7 @@ async fn serve_connection(stream: UnixStream) {
                         ErrorCode::FrameTooLarge,
                         "frame exceeds the 1 MiB limit",
                     );
-                    let _ = write_frame(&mut write_half, &response).await;
+                    let _ = responses.send(response).await;
                 }
                 break;
             }
@@ -280,23 +300,68 @@ async fn serve_connection(stream: UnixStream) {
             }
         };
 
-        let response = match serde_json::from_slice::<Request>(&frame) {
-            Ok(request) => {
-                let span = tracing::info_span!(
-                    "request",
-                    request_id = request.id,
-                    method = %request.method,
-                );
-                async {
-                    tracing::info!("handling request");
-                    dispatch(&request, &mut negotiated)
+        let request = match serde_json::from_slice::<Request>(&frame) {
+            Ok(request) => request,
+            Err(error) => {
+                let response = Response::parse_error(format!("malformed request: {error}"));
+                if responses.send(response).await.is_err() {
+                    break;
                 }
-                .instrument(span)
-                .await
+                continue;
             }
-            Err(error) => Response::parse_error(format!("malformed request: {error}")),
         };
 
+        let span = tracing::info_span!(
+            "request",
+            request_id = request.id,
+            method = %request.method,
+        );
+
+        match Method::from_name(&request.method) {
+            // The handshake and unknown methods produce their response
+            // immediately; handling them here keeps the handshake ordered
+            // ahead of every later response on this connection.
+            Some(Method::ContractVersion) | None => {
+                let response = async {
+                    tracing::info!("handling request");
+                    dispatch(&request, &negotiated)
+                }
+                .instrument(span)
+                .await;
+                if responses.send(response).await.is_err() {
+                    break;
+                }
+            }
+            Some(_) => {
+                let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
+                    break;
+                };
+                let responses = responses.clone();
+                let negotiated = Arc::clone(&negotiated);
+                tokio::spawn(
+                    async move {
+                        tracing::info!("handling request");
+                        let response = dispatch(&request, &negotiated);
+                        let _ = responses.send(response).await;
+                        drop(permit);
+                    }
+                    .instrument(span),
+                );
+            }
+        }
+    }
+
+    // Closing this sender lets the writer drain everything already dispatched,
+    // including responses owned by tasks spawned above, before it shuts down.
+    drop(responses);
+    if writer.await.is_err() {
+        tracing::error!("connection writer task failed");
+    }
+}
+
+/// Writes queued responses until the queue closes, then shuts the socket down.
+async fn write_responses(mut write_half: OwnedWriteHalf, mut queued: mpsc::Receiver<Response>) {
+    while let Some(response) = queued.recv().await {
         if let Err(error) = write_frame(&mut write_half, &response).await {
             tracing::error!("connection write failed: {error}");
             break;
@@ -311,7 +376,7 @@ async fn serve_connection(stream: UnixStream) {
 /// Validation follows the contract order: method lookup, then the negotiation
 /// check, then params. Unknown methods stay `unknown_method` whether or not the
 /// connection has negotiated.
-fn dispatch(request: &Request, negotiated: &mut bool) -> Response {
+fn dispatch(request: &Request, negotiated: &AtomicBool) -> Response {
     let Some(method) = Method::from_name(&request.method) else {
         return Response::error(
             Some(request.id),
@@ -320,7 +385,7 @@ fn dispatch(request: &Request, negotiated: &mut bool) -> Response {
         );
     };
 
-    if method != Method::ContractVersion && !*negotiated {
+    if method != Method::ContractVersion && !negotiated.load(Ordering::Acquire) {
         return Response::error_with_data(
             Some(request.id),
             ErrorCode::VersionMismatch,
@@ -337,7 +402,7 @@ fn dispatch(request: &Request, negotiated: &mut bool) -> Response {
 
 /// Handles the `contract.version` handshake, including a repeat on an already
 /// negotiated connection.
-fn negotiate(request: &Request, negotiated: &mut bool) -> Response {
+fn negotiate(request: &Request, negotiated: &AtomicBool) -> Response {
     let params: ContractVersionParams = match serde_json::from_value(request.params.clone()) {
         Ok(params) => params,
         Err(error) => {
@@ -362,7 +427,7 @@ fn negotiate(request: &Request, negotiated: &mut bool) -> Response {
         );
     }
 
-    *negotiated = true;
+    negotiated.store(true, Ordering::Release);
     match serde_json::to_value(Outcome::ok(version)) {
         Ok(result) => Response::success(request.id, result),
         Err(error) => Response::error(

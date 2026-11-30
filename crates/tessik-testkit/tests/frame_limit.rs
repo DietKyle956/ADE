@@ -190,7 +190,7 @@ async fn oversized_frame_without_recoverable_id_closes_connection_logs_and_daemo
         "expected the oversize log line, got {stderr:?}"
     );
 
-    let mut client = daemon
+    let client = daemon
         .connect()
         .await
         .expect("a fresh connection should still work");

@@ -405,7 +405,7 @@ async fn request_decodes_an_error_envelope_without_a_protocol_error() {
         other => panic!("unexpected method {other}"),
     });
 
-    let mut client = peer.connect().await.expect("handshake should succeed");
+    let client = peer.connect().await.expect("handshake should succeed");
 
     let outcome: Outcome<Value> = client
         .request(Method::Gc, json!({}))
@@ -442,7 +442,7 @@ async fn contract_version_turns_an_error_envelope_into_a_version_mismatch() {
         ),
     });
 
-    let mut client = peer.connect().await.expect("handshake should succeed");
+    let client = peer.connect().await.expect("handshake should succeed");
 
     let error = client
         .contract_version()
@@ -478,7 +478,7 @@ async fn contract_version_probes_with_the_client_major_and_keeps_the_cached_vers
         )
     });
 
-    let mut client = peer.connect().await.expect("handshake should succeed");
+    let client = peer.connect().await.expect("handshake should succeed");
     assert_eq!(client.version().semver, "1.0.0");
 
     let probed = client

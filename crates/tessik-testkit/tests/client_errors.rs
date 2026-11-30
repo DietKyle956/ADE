@@ -13,7 +13,7 @@ use tessik_testkit::TestDaemon;
 #[tokio::test]
 async fn typed_client_returns_not_implemented_envelope_and_keeps_serving() {
     let daemon = TestDaemon::spawn().await.expect("daemon should spawn");
-    let mut client = daemon.connect().await.expect("client should connect");
+    let client = daemon.connect().await.expect("client should connect");
 
     let outcome = client
         .request::<Value>(Method::Gc, json!({}))
@@ -50,7 +50,7 @@ async fn typed_client_returns_not_implemented_envelope_and_keeps_serving() {
 #[tokio::test]
 async fn typed_client_rejects_wrong_contract_version_params() {
     let daemon = TestDaemon::spawn().await.expect("daemon should spawn");
-    let mut client = daemon.connect().await.expect("client should connect");
+    let client = daemon.connect().await.expect("client should connect");
 
     let error = client
         .request::<Value>(Method::ContractVersion, json!({"unexpected": true}))
@@ -68,7 +68,7 @@ async fn typed_client_rejects_wrong_contract_version_params() {
 #[tokio::test]
 async fn typed_client_maps_frame_too_large_and_daemon_accepts_fresh_connection() {
     let daemon = TestDaemon::spawn().await.expect("daemon should spawn");
-    let mut client = daemon.connect().await.expect("client should connect");
+    let client = daemon.connect().await.expect("client should connect");
 
     let error = client
         .request::<Value>(Method::Gc, json!({"padding": "a".repeat(MAX_FRAME_SIZE)}))
@@ -79,7 +79,7 @@ async fn typed_client_maps_frame_too_large_and_daemon_accepts_fresh_connection()
 
     // The oversized frame is never served, and the daemon keeps accepting
     // fresh connections afterwards.
-    let mut fresh = daemon
+    let fresh = daemon
         .connect()
         .await
         .expect("daemon should accept a fresh connection after an oversized frame");
