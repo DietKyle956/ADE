@@ -1,0 +1,3 @@
+# Tessik supervises processes but never orchestrates work
+
+The brief says Tessik is not an orchestration framework, yet it manages readiness, health, crash recovery, and restart, which reads as a contradiction. Tessik makes only environment-local decisions: restart a crashed process, reclaim resources, retry a readiness probe, allow, deny, or gate a call per Policy. It never makes task-level decisions such as what to edit, which test to run, whether a change is correct, or when to retry a fix. Verification means producing evidence; judging correctness belongs to the Agent or a human. Consequence: any feature that loops the Agent, scores its output, or decides the next step belongs to the Harness, not Tessik, no matter how convenient it would be to bundle.

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Baseline runner for ADE.
+# Baseline runner for Tessik.
 # Rendered by repo-init from templates/scripts/init.sh; edit the template, not this file.
 
 set -euo pipefail
 
-PROJECT_NAME="ADE"
+PROJECT_NAME="Tessik"
 INSTALL_CMD="cargo fetch"
 CHECK_CMD="cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test --all-targets"
 BUILD_CMD="cargo build"
