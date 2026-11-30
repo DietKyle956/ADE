@@ -30,8 +30,24 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Build
-        run: cargo build
+        run: cargo build --workspace
       - name: Test
-        run: cargo test --all-targets
+        run: cargo test --workspace --all-targets
+
+  container-tests:
+    name: Container tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+      - name: Verify container runtime
+        run: docker info --format '{{.ServerVersion}}'
+      - name: Run container tests
+        run: cargo test --workspace --all-targets -- --ignored container_

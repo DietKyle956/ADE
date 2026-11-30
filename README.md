@@ -11,10 +11,29 @@ definition. V1 scope is set; implementation is in progress.
 ## Development
 
 ```sh
-cargo build
-cargo test --all-targets
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --all-targets
+cargo build --workspace
 ./scripts/init.sh
 ```
+
+`./scripts/init.sh` runs the same checks plus `cargo fetch`. The commands above
+cover every workspace member under `crates/`.
+
+### Container tests
+
+Container tests need a real container runtime, so they are separated from the
+ordinary suite:
+
+- A container test is a test function whose name starts with `container_`.
+- It must carry `#[ignore = "requires container runtime"]`.
+- A plain `cargo test --workspace --all-targets` run skips them.
+- CI's Docker job runs only the marked tests:
+  `cargo test --workspace --all-targets -- --ignored container_`. The
+  `container_` name prefix is the filter that ties a test to that job.
+
+F1 currently has no container tests.
 
 ## Branches
 
