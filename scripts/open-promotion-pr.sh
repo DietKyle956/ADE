@@ -56,8 +56,18 @@ trap 'rm -f "$body"' EXIT
   echo "</details>"
 } > "$body"
 
-gh pr create "${repo_args[@]}" \
+# A push-triggered run and the auto-merge run can both reach this point. If the
+# other one won, the create fails with "already exists"; treat that as success.
+if ! create_out="$(gh pr create "${repo_args[@]}" \
   --base "$BASE" \
   --head "$HEAD" \
   --title "Promote $HEAD to $BASE" \
-  --body-file "$body"
+  --body-file "$body" 2>&1)"; then
+  if [ -n "$(gh pr list "${repo_args[@]}" --base "$BASE" --head "$HEAD" --state open --json number --jq '.[0].number // empty')" ]; then
+    echo "Another run opened the $HEAD -> $BASE promotion PR first."
+    exit 0
+  fi
+  printf '%s\n' "$create_out" >&2
+  exit 1
+fi
+printf '%s\n' "$create_out"
