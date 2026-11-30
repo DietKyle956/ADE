@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-of-session gate for ADE.
+# End-of-session gate for Tessik.
 # Rendered by repo-init from templates/scripts/clean-state.sh; edit the template, not this file.
 # The gate writes nothing; its only side effects are running the project baseline and codegraph status.
 #
@@ -15,7 +15,7 @@ cd "$REPO_ROOT" || {
   exit 2
 }
 
-PROJECT_NAME="ADE"
+PROJECT_NAME="Tessik"
 
 SOURCE_DIRS_RAW="src"
 SRC_DIRS=()
