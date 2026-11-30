@@ -41,13 +41,14 @@ The required loop for every task:
    `gh pr create --base working --head ADE-<n>-<slug>`.
    The PR body MUST be generated with `/skill:pr`. This is not optional.
 5. CI runs on every PR targeting `working`. The `Auto-merge to working`
-   workflow enables native auto-merge, so the PR merges itself once `CI` is
-   green and the branch is mergeable. Do not merge it by hand; do not enable
-   auto-merge manually.
-6. Merging into `working` triggers `Promote working to main`, which opens (or
-   refreshes) a `working` -> `main` PR. That promotion PR is the human gate:
-   never merge it, never approve it, never enable auto-merge on it. A human
-   merges it.
+   workflow waits for the required `CI` check, merges the PR with a merge
+   commit, and opens the promotion PR in the same run. Do not merge the
+   feature PR by hand and do not enable auto-merge manually; a new push
+   supersedes the in-flight auto-merge run.
+6. The promotion PR (`working` -> `main`) is the human gate: never merge it,
+   never approve it, never enable auto-merge on it. A human merges it. If the
+   promotion PR is missing after a merge, run
+   `gh workflow run promote.yml --ref working`.
 7. Submit the Curved issue for review with evidence after the promotion PR
    exists: `curved review ADE-<n> "<summary>"`.
 
