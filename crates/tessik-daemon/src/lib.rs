@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use tessik_protocol::{
-    ContractVersion, ErrorCode, Method, Request, Response, read_frame, write_frame,
+    ContractVersion, ErrorCode, FrameError, Method, Request, Response, read_frame, write_frame,
 };
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -142,6 +142,18 @@ async fn serve_connection(stream: UnixStream) {
         let frame = match read_frame(&mut reader).await {
             Ok(Some(frame)) => frame,
             Ok(None) => break,
+            Err(FrameError::TooLarge { recovered_id }) => {
+                eprintln!("tessikd: closing connection: frame exceeds the 1 MiB limit");
+                if let Some(id) = recovered_id {
+                    let response = Response::error(
+                        Some(id),
+                        ErrorCode::FrameTooLarge,
+                        "frame exceeds the 1 MiB limit",
+                    );
+                    let _ = write_frame(&mut write_half, &response).await;
+                }
+                break;
+            }
             Err(error) => {
                 eprintln!("tessikd: connection read failed: {error}");
                 break;
