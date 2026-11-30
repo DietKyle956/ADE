@@ -16,6 +16,9 @@ The daemon recognizes sixteen method names. In this build every one except
   pipelining.
 - A request carries `jsonrpc`, an integer `id`, `method`, and `params`. `params`
   is an object and defaults to `{}`.
+- The daemon decodes every frame as a request. A frame that is not valid JSON,
+  or valid JSON that does not match the request shape, is a `parse_error` with
+  a null `id`.
 - A response carries `jsonrpc`, the same `id`, and exactly one of `result` or
   `error`.
 
@@ -89,7 +92,7 @@ Rules:
 Validation order:
 
 ```text
-parse frame -> JSON-RPC envelope -> method lookup (unknown_method)
+decode request (parse_error) -> method lookup (unknown_method)
   -> negotiation check (version_mismatch) -> params validation (invalid_params)
 ```
 
@@ -99,35 +102,36 @@ parse frame -> JSON-RPC envelope -> method lookup (unknown_method)
 
 Protocol failures use the JSON-RPC `error` member. Its `data` object carries
 `{"code":"<stable name>"}` plus any fields defined for that code. A
-`parse_error` response carries a `null` `id`.
+`parse_error` response carries a `null` `id`. Because every frame is decoded
+as a request, both malformed JSON and valid JSON that is not a request produce
+`parse_error`; `invalid_request` is reserved and is not emitted in this build.
 
-| Stable code | JSON-RPC code | Meaning |
-| --- | --- | --- |
-| `parse_error` | `-32700` | The frame is not valid JSON; id is null. |
-| `invalid_request` | `-32600` | Valid JSON, but not a JSON-RPC request. |
-| `unknown_method` | `-32601` | The method name is not one of the sixteen. |
-| `invalid_params` | `-32602` | Params do not match the method. |
-| `internal` | `-32603` | The daemon could not produce a response. |
-| `frame_too_large` | `-32001` | The line exceeds the 1 MiB frame limit. |
-| `version_mismatch` | `-32002` | The handshake is required or incompatible. |
-| `io` | `-32003` | A transport read or write failed. |
-| `timeout` | `-32004` | The request was not answered in time. |
-| `daemon_unavailable` | `-32005` | The client could not reach the daemon. |
+| Stable code | JSON-RPC code | Emitted by | Meaning |
+| --- | --- | --- | --- |
+| `parse_error` | `-32700` | daemon | The frame is not a decodable request; id is null. |
+| `invalid_request` | `-32600` | reserved | Defined for decoding, but never produced in this build. |
+| `unknown_method` | `-32601` | daemon | The method name is not one of the sixteen. |
+| `invalid_params` | `-32602` | daemon | Params do not match the method. |
+| `internal` | `-32603` | daemon | The daemon could not produce a response. |
+| `frame_too_large` | `-32001` | daemon | The line exceeds the 1 MiB frame limit. |
+| `version_mismatch` | `-32002` | daemon | The handshake is required or incompatible. |
+| `io` | `-32003` | client | A transport read or write failed. |
+| `timeout` | `-32004` | client | The request was not answered in time. |
+| `daemon_unavailable` | `-32005` | client | The client could not reach the daemon. |
 
 ### Domain errors
 
-Domain failures use the `error` envelope. The stable codes defined today are:
+Domain failures use the `error` envelope. The only stable code defined and
+emitted in this build is:
 
 | Stable code | Meaning |
 | --- | --- |
-| `unknown_tool` | The tool name is not known. |
-| `unknown_session` | The session id is not known to the daemon. |
 | `not_implemented` | The method is known but its feature has not landed. |
 
 In this build every known method except `contract.version` returns:
 
 ```json
-{"status":"error","error":{"code":"not_implemented","message":"method not implemented in this build"}}
+{"status":"error","error":{"code":"not_implemented","message":"method session.create is not implemented in this build"}}
 ```
 
 ## Wire examples
@@ -157,7 +161,7 @@ The same method after negotiation returns the result envelope:
 
 ```json
 {"jsonrpc":"2.0","id":3,"method":"session.create","params":{}}
-{"jsonrpc":"2.0","id":3,"result":{"status":"error","error":{"code":"not_implemented","message":"method not implemented in this build"}}}
+{"jsonrpc":"2.0","id":3,"result":{"status":"error","error":{"code":"not_implemented","message":"method session.create is not implemented in this build"}}}
 ```
 
 The `message` strings are illustrative and may change. The `code` values, the
