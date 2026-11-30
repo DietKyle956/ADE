@@ -15,6 +15,29 @@ pub const APP_DIR: &str = "tessik";
 /// Name of the daemon's Unix socket file.
 pub const SOCKET_FILE: &str = "tessikd.sock";
 
+/// Name of the daemon's instance-lock file in the runtime directory.
+///
+/// The single-instance guarantee is a non-blocking advisory lock on this file
+/// held for the daemon's lifetime.
+pub const INSTANCE_LOCK_FILE: &str = "tessikd.lock";
+
+/// Name of the daemon's pid file in the runtime directory.
+///
+/// Written atomically after the instance lock is held and removed before the
+/// lock is released.
+pub const PID_FILE: &str = "tessikd.pid";
+
+/// Name of the cross-process client auto-spawn lock in the runtime directory.
+///
+/// Clients take this lock to choose exactly one spawner.
+pub const SPAWN_LOCK_FILE: &str = "tessikd.spawn.lock";
+
+/// Name of the auto-spawn daemon log in the data directory.
+///
+/// A spawned daemon writes stdout and stderr here, away from the client's
+/// stdio.
+pub const DAEMON_LOG_FILE: &str = "daemon.log";
+
 /// Environment variable holding an explicit socket path.
 pub const SOCKET_ENV: &str = "TESSIK_SOCKET";
 
