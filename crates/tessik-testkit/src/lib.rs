@@ -1,7 +1,9 @@
 //! Black-box helpers for driving the real `tessikd` binary.
 //!
-//! The only seam is the daemon process itself: each [`TestDaemon`] owns a
-//! `TempDir` containing the Unix socket, the data directory, and the captured
+//! The seams are the real processes and two test doubles: the `tessikd`
+//! daemon ([`TestDaemon`]), the `tessik` CLI ([`TestCommand`]), a temporary
+//! [`Workspace`] tree, and a [`FixedClock`] for time. Each [`TestDaemon`] owns
+//! a `TempDir` containing the Unix socket, the data directory, and the captured
 //! stdout and stderr logs. Nothing here mocks the protocol or reaches into
 //! daemon internals.
 
@@ -217,11 +219,12 @@ pub struct TestDaemonConfig {
     pub cli_binary: Option<PathBuf>,
 }
 
-/// A running `tessikd` child together with its private temporary workspace.
+/// A running `tessikd` child together with its private temporary directory.
 #[derive(Debug)]
 pub struct TestDaemon {
     child: std::process::Child,
-    // Owns the socket, data dir, and both captured logs; removed when dropped.
+    // Temporary directory owning the socket, data dir, and both captured logs;
+    // removed when dropped.
     _tempdir: TempDir,
     pid: u32,
     socket: PathBuf,

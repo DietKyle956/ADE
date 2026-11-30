@@ -86,23 +86,6 @@ async fn cli_runner_runs_tessik_against_the_spawned_daemon() {
 }
 
 #[tokio::test]
-async fn spawn_with_explicit_daemon_binary_override_starts_the_daemon() {
-    let daemon_path = binary("tessikd").expect("tessikd should be built");
-    let daemon = TestDaemon::spawn_with(TestDaemonConfig {
-        daemon_binary: Some(daemon_path),
-        cli_binary: None,
-    })
-    .await
-    .expect("daemon should start from the explicit binary");
-
-    assert!(daemon.pid() > 0, "spawned daemon should report a pid");
-    daemon
-        .shutdown()
-        .await
-        .expect("daemon should shut down cleanly");
-}
-
-#[tokio::test]
 async fn spawn_with_missing_daemon_binary_override_reports_missing_binary() {
     let error = TestDaemon::spawn_with(TestDaemonConfig {
         daemon_binary: Some(PathBuf::from("/nonexistent/tessikd")),

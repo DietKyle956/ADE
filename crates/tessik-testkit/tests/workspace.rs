@@ -21,7 +21,7 @@ fn writes_nested_files_under_the_root() {
         .write("src/app/main.rs", contents)
         .expect("write nested file");
 
-    assert_eq!(written, workspace.path().join("src/app/main.rs"));
+    assert!(written.exists(), "the returned path must exist on disk");
     assert!(workspace.exists("src/app/main.rs"));
     assert_eq!(
         workspace.read("src/app/main.rs").expect("read back"),

@@ -2,7 +2,7 @@
 //!
 //! A test that panics after the daemon started must leave nothing behind: the
 //! `Drop` guard has to reap the child process and remove the temporary
-//! workspace. The panic is raised on a dedicated thread so this test can join
+//! directory. The panic is raised on a dedicated thread so this test can join
 //! it and observe the unwind, then inspect the process table and the
 //! filesystem after the guard has run.
 
@@ -74,12 +74,12 @@ fn panic_after_spawn_leaves_no_daemon_process_or_workspace() {
 
     assert!(
         !started.socket.exists(),
-        "socket {} survived the panic; the guard should remove the workspace",
+        "socket {} survived the panic; the guard should remove the temporary directory",
         started.socket.display()
     );
     assert!(
         !started.data_dir.exists(),
-        "data dir {} survived the panic; the guard should remove the workspace",
+        "data dir {} survived the panic; the guard should remove the temporary directory",
         started.data_dir.display()
     );
 }
