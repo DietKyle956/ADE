@@ -1,8 +1,12 @@
 name: Auto-merge to working
 
-# Feature PRs targeting `working` merge themselves once required checks pass.
-# The required check (`CI`) comes from branch protection on `working`, so
-# without it native auto-merge would have nothing to wait for.
+# Feature PRs targeting `working` merge themselves once the required checks
+# pass, then hand off to the promotion PR in the same run.
+#
+# The merge is performed with GITHUB_TOKEN, and pushes made with GITHUB_TOKEN
+# do not trigger other workflows. That is why promotion is started here instead
+# of relying on the push event in promote.yml. The push trigger there remains
+# for human and agent merges.
 
 on:
   pull_request:
@@ -10,30 +14,60 @@ on:
     branches: [working]
 
 permissions:
-  contents: write
+  contents: read
   pull-requests: write
 
 concurrency:
   group: auto-merge-${{ github.event.pull_request.number }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
-  enable-auto-merge:
-    name: Enable auto-merge
+  merge:
+    name: Auto-merge
     if: >-
       github.event.pull_request.draft == false &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 30
     steps:
-      - name: Enable auto-merge with a merge commit
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Wait for required checks
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           PR_URL: ${{ github.event.pull_request.html_url }}
         run: |
-          already="$(gh pr view "$PR_URL" --json autoMergeRequest --jq '.autoMergeRequest != null')"
-          if [ "$already" = "true" ]; then
-            echo "Auto-merge already enabled."
+          state="$(gh pr view "$PR_URL" --json state --jq .state)"
+          if [ "$state" != "OPEN" ]; then
+            echo "PR is $state; nothing to merge."
             exit 0
           fi
-          gh pr merge --auto --merge "$PR_URL"
+          gh pr checks "$PR_URL" --required --watch --interval 10
+      - name: Merge and open the promotion PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          state="$(gh pr view "$PR_URL" --json state --jq .state)"
+          if [ "$state" = "MERGED" ]; then
+            echo "PR is already merged."
+            exit 0
+          fi
+          if [ "$state" != "OPEN" ]; then
+            echo "PR is $state; nothing to merge."
+            exit 0
+          fi
+
+          current_sha="$(gh pr view "$PR_URL" --json headRefOid --jq .headRefOid)"
+          if [ "$current_sha" != "$EXPECTED_SHA" ]; then
+            echo "PR head moved from $EXPECTED_SHA to $current_sha; a newer run owns this merge."
+            exit 0
+          fi
+
+          gh pr merge "$PR_URL" --merge --match-head-commit "$EXPECTED_SHA"
+          ./scripts/open-promotion-pr.sh main working
