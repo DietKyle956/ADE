@@ -12,8 +12,23 @@ The daemon recognizes sixteen method names. In this build every one except
 
 - JSON-RPC 2.0 over newline-delimited JSON on one Unix socket.
 - A frame is one JSON value on one line, at most 1 MiB (`MAX_FRAME_SIZE`).
-- Connections are served sequentially: one response per request, in order. No
-  pipelining.
+- Each connection is multiplexed. The daemon reads frames continuously and
+  dispatches known methods concurrently, with a fixed cap of 128 requests in
+  flight per connection. Responses are written through one serialized writer
+  per connection and may therefore arrive out of order; correlate each
+  response with its request by `id`.
+- After reading a frame the daemon waits for one of the 128 in-flight slots
+  before dispatching it. While all 128 are in flight it stops reading further
+  frames, so at most one frame is read ahead. This backpressure bounds the
+  queued work; the daemon never buffers unbounded work for a connection.
+- The `contract.version` handshake is processed before any later frame on the
+  same connection: no later request is dispatched until the handshake response
+  has been produced.
+- The daemon answers every request `id` exactly once. Its response `id` equals
+  the request `id`; a `null` `id` appears only on a `parse_error`.
+- An inbound frame larger than `MAX_FRAME_SIZE` is answered with
+  `frame_too_large` when the daemon can recover an `id` from the first 1 MiB,
+  after which the daemon closes that connection.
 - A request carries `jsonrpc`, an integer `id`, `method`, and `params`. `params`
   is an object and defaults to `{}`.
 - The daemon decodes every frame as a request. A frame that is not valid JSON,
@@ -21,6 +36,19 @@ The daemon recognizes sixteen method names. In this build every one except
   a null `id`.
 - A response carries `jsonrpc`, the same `id`, and exactly one of `result` or
   `error`.
+
+### Request ids
+
+Daemon to client:
+
+- The `id` of every response equals the `id` of the request it answers.
+- `null` is used only for `parse_error`, where no request `id` was decoded.
+- Every request `id` is answered exactly once.
+
+Typed client to daemon:
+
+- Ids are positive integers, allocated atomically starting at 1 per connection.
+- An id is never reused within a connection.
 
 ## Result envelope
 
@@ -85,6 +113,8 @@ Rules:
 
 - Repeating `contract.version` on a negotiated connection is allowed and
   returns the same `ok` envelope.
+- Pipelining the handshake with later requests is allowed: the handshake frame
+  is processed first, so those later frames see a negotiated connection.
 - Every other known method on an unnegotiated connection returns the same
   `version_mismatch` protocol error.
 - An unknown method returns `unknown_method` regardless of negotiation.
@@ -113,11 +143,11 @@ as a request, both malformed JSON and valid JSON that is not a request produce
 | `unknown_method` | `-32601` | daemon | The method name is not one of the sixteen. |
 | `invalid_params` | `-32602` | daemon | Params do not match the method. |
 | `internal` | `-32603` | daemon | The daemon could not produce a response. |
-| `frame_too_large` | `-32001` | daemon | The line exceeds the 1 MiB frame limit. |
+| `frame_too_large` | `-32001` | daemon, client | A frame exceeds the 1 MiB limit: the daemon rejects an inbound line and closes the connection; the client rejects an outbound request locally. |
 | `version_mismatch` | `-32002` | daemon | The handshake is required or incompatible. |
-| `io` | `-32003` | client | A transport read or write failed. |
-| `timeout` | `-32004` | client | The request was not answered in time. |
-| `daemon_unavailable` | `-32005` | client | The client could not reach the daemon. |
+| `io` | `-32003` | reserved | Defined for transport I/O failures, but not emitted by this build's client. |
+| `timeout` | `-32004` | client | The call was not answered before its deadline; its pending entry is dropped and a late response is ignored. |
+| `daemon_unavailable` | `-32005` | client | No usable connection: connecting failed, the read side failed or hit EOF, or the call was made on a closed client. |
 
 ### Domain errors
 
@@ -164,18 +194,70 @@ The same method after negotiation returns the result envelope:
 {"jsonrpc":"2.0","id":3,"result":{"status":"error","error":{"code":"not_implemented","message":"method session.create is not implemented in this build"}}}
 ```
 
+Two requests pipelined on one negotiated connection, with the responses
+arriving out of order:
+
+```json
+{"jsonrpc":"2.0","id":4,"method":"session.get","params":{}}
+{"jsonrpc":"2.0","id":5,"method":"tools.list","params":{}}
+{"jsonrpc":"2.0","id":5,"result":{"status":"error","error":{"code":"not_implemented","message":"method tools.list is not implemented in this build"}}}
+{"jsonrpc":"2.0","id":4,"result":{"status":"error","error":{"code":"not_implemented","message":"method session.get is not implemented in this build"}}}
+```
+
+The client sends ids 4 and 5 before reading either response; the daemon may
+answer 5 first. Each response is correlated by `id`, and the order of responses
+carries no meaning.
+
 The `message` strings are illustrative and may change. The `code` values, the
 JSON-RPC numbers, and the envelope field names are stable.
 
 ## Typed client
 
-The typed client in `tessik-protocol`:
+`tessik_protocol::Client` is the typed client. One client is one multiplexed
+connection: a single background reader routes responses to pending calls by
+`id`, and writes are serialized through one writer. The client is `Clone`; a
+clone shares the same connection and may be used from any task, and calls take
+`&self`.
 
-- `connect()` opens the socket, performs the handshake with its compiled
-  protocol major, and caches the negotiated version. It does not return a
-  connection that has not been negotiated.
-- Domain outcomes decode to `Outcome<T>`.
-- Protocol failures surface as `ProtocolError`.
+```text
+connect(path) -> Result<Self, ProtocolError>
+with_timeout(self, Duration) -> Self
+version(&self) -> &ContractVersion
+is_closed(&self) -> bool
+request<T: DeserializeOwned>(&self, Method, Value) -> Result<Outcome<T>, ProtocolError>
+request_within<T: DeserializeOwned>(&self, Method, Value, Duration) -> Result<Outcome<T>, ProtocolError>
+contract_version(&self) -> Result<ContractVersion, ProtocolError>
+close(self)
+```
+
+- `connect` opens the socket, sends the `contract.version` handshake with its
+  compiled protocol major, awaits the response, and caches the negotiated
+  version. It never returns a connection that has not been negotiated.
+- `with_timeout` sets the default per-call deadline for the returned client.
+  The initial default is 30 seconds, so a fresh client waits at most 30
+  seconds per call. `request` uses that deadline; `request_within` overrides it
+  for one call.
+- Request ids are positive integers allocated atomically starting at 1 on each
+  connection; an id is never reused within a connection.
+- When a call's deadline expires, the client removes its pending entry,
+  returns the `timeout` protocol error (`-32004`), and ignores a response that
+  arrives later for that id.
+- Responses may arrive out of order and are matched to pending calls by `id`.
+  Writes from concurrent clones are serialized.
+- A domain `error` envelope decodes to an `Outcome` and is not a protocol
+  error; it never affects other in-flight calls.
+- If the read side fails or reaches EOF, every pending call fails with
+  `daemon_unavailable` (`-32005`), the client is marked closed, and later calls
+  fail immediately with `daemon_unavailable` without writing anything.
+- `close` shuts the connection down and cannot fail. Teardown is awaited
+  before it returns: both background tasks are stopped and joined. Other
+  clones observe a closed client, and their outstanding and later calls fail
+  as above.
+- `is_closed` reports whether the client is closed. `version` returns the
+  version cached by `connect`. `contract_version` performs the handshake again
+  on the live connection and returns the negotiated version.
+- An outbound request larger than `MAX_FRAME_SIZE` is rejected locally with
+  `frame_too_large`; nothing is written and the connection stays usable.
 - A version mismatch is a `ProtocolError` because the connection is unusable;
   it is never delivered as an envelope error.
 

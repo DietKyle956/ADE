@@ -171,12 +171,12 @@ async fn explicit_flags_take_precedence_over_environment() {
 async fn daemon_logs_request_id_and_method_fields() {
     let daemon = spawn_with_env(Vec::new()).await;
 
-    let mut client = daemon.connect().await.expect("client should connect");
+    let client = daemon.connect().await.expect("client should connect");
     client
         .contract_version()
         .await
         .expect("contract.version should succeed");
-    client.close().await.expect("client should close cleanly");
+    client.close().await;
 
     let deadline = Instant::now() + Duration::from_secs(2);
     let stderr = loop {
@@ -209,12 +209,12 @@ async fn daemon_logs_request_id_and_method_fields() {
 async fn log_filter_suppresses_request_fields() {
     let daemon = spawn_with_env(vec![("TESSIK_LOG".into(), "error".into())]).await;
 
-    let mut client = daemon.connect().await.expect("client should connect");
+    let client = daemon.connect().await.expect("client should connect");
     client
         .contract_version()
         .await
         .expect("contract.version should succeed");
-    client.close().await.expect("client should close cleanly");
+    client.close().await;
 
     // Give the daemon time to flush any log it would have emitted.
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -244,12 +244,12 @@ async fn invalid_log_filter_falls_back_to_info() {
     // valid target directives and silently suppress the request logs.
     let daemon = spawn_with_env(vec![("TESSIK_LOG".into(), "tessik=nonsense".into())]).await;
 
-    let mut client = daemon.connect().await.expect("client should connect");
+    let client = daemon.connect().await.expect("client should connect");
     client
         .contract_version()
         .await
         .expect("contract.version should succeed");
-    client.close().await.expect("client should close cleanly");
+    client.close().await;
 
     let deadline = Instant::now() + Duration::from_secs(2);
     let stderr = loop {

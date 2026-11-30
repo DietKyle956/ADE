@@ -269,7 +269,7 @@ async fn raw_malformed_json_returns_parse_error_and_daemon_keeps_serving() {
         .await
         .expect("typed client should connect after the parse error");
     assert_literal_contract_version(client.version());
-    client.close().await.expect("client should close cleanly");
+    client.close().await;
 
     daemon
         .shutdown()
@@ -494,7 +494,7 @@ async fn daemon_survives_every_raw_error_path() {
         .await
         .expect("fresh typed client should connect after every error path");
     assert_literal_contract_version(client.version());
-    client.close().await.expect("client should close cleanly");
+    client.close().await;
 
     daemon
         .shutdown()
