@@ -17,7 +17,7 @@ cd "$REPO_ROOT" || {
 
 PROJECT_NAME="Tessik"
 
-SOURCE_DIRS_RAW="src"
+SOURCE_DIRS_RAW="crates"
 SRC_DIRS=()
 for dir in $SOURCE_DIRS_RAW; do
   if [ -n "$dir" ]; then

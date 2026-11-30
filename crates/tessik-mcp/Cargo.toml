@@ -1,0 +1,12 @@
+[package]
+name = "tessik-mcp"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "tessik_mcp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tessik-mcp"
+path = "src/main.rs"

@@ -1,6 +1,24 @@
-[package]
-name = "tessik"
+[workspace]
+resolver = "3"
+members = [
+  "crates/tessik-protocol",
+  "crates/tessik-daemon",
+  "crates/tessik",
+  "crates/tessik-mcp",
+  "crates/tessik-testkit",
+]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 
-[dependencies]
+[workspace.dependencies]
+tessik-protocol = { path = "crates/tessik-protocol" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "signal", "time", "process", "sync", "fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+clap = { version = "4", features = ["derive"] }
+tempfile = "3"
+libc = "0.2"
