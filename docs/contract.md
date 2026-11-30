@@ -201,3 +201,24 @@ The typed client in `tessik-protocol`:
 - The runtime directory is created with mode `0700`; the socket is mode `0600`.
 - `SIGTERM` and `SIGINT` stop the accept loop, drain in-flight connections for
   a short window, and remove the socket file.
+
+### Runtime directory contents
+
+The runtime directory is the identity of a daemon: every process that targets
+the same socket competes for the same lock, pid, and spawn-lock files. The
+names are constants in `tessik_protocol::paths`, shared by the daemon, the
+client auto-spawn, and the testkit.
+
+| File | Purpose | Mode |
+| --- | --- | --- |
+| `tessikd.sock` | listening Unix socket | `0600` |
+| `tessikd.lock` | instance lock, held for the daemon's lifetime | `0600` |
+| `tessikd.pid` | daemon pid, written after the lock is held | `0600` |
+| `tessikd.spawn.lock` | cross-process client auto-spawn lock | `0600` |
+
+The auto-spawn daemon log lives in the data directory as `daemon.log`, mode
+`0600`, so a spawned daemon never inherits the client's stdio.
+
+This build creates the socket only. The instance lock and pid file arrive with
+the single-instance lifecycle, and the spawn lock with client auto-spawn; the
+names are fixed here so those features and their tests agree.

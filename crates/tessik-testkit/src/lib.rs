@@ -2,30 +2,38 @@
 //!
 //! The seams are the real processes and two test doubles: the `tessikd`
 //! daemon ([`TestDaemon`]), the `tessik` CLI ([`TestCommand`]), a temporary
-//! [`Workspace`] tree, and a [`FixedClock`] for time. Each [`TestDaemon`] owns
-//! a `TempDir` containing the Unix socket, the data directory, and the captured
-//! stdout and stderr logs. Nothing here mocks the protocol or reaches into
-//! daemon internals.
+//! [`Workspace`] tree, and a [`FixedClock`] for time. A [`TestDaemon`] spawned
+//! through the default modes owns a `TempDir` containing the Unix socket, the
+//! data directory, and the captured stdout and stderr logs. A daemon spawned
+//! with [`TestDaemon::spawn_at`] instead lives in the caller's
+//! [`DaemonLayout`]: only the private log directory is owned by the testkit.
+//! Nothing here mocks the protocol or reaches into daemon internals.
 
 pub mod clock;
+pub mod detached;
+pub mod layout;
 pub mod workspace;
 
 pub use clock::FixedClock;
+pub use detached::AutoDaemon;
+pub use layout::DaemonLayout;
 pub use workspace::Workspace;
 
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Child, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
-use tessik_protocol::paths::{APP_DIR, DATA_DIR_ENV, SOCKET_ENV, SOCKET_FILE};
+use tessik_protocol::paths::{
+    APP_DIR, DATA_DIR_ENV, INSTANCE_LOCK_FILE, PID_FILE, SOCKET_ENV, SOCKET_FILE, SPAWN_LOCK_FILE,
+};
 use tessik_protocol::{Client, ProtocolError};
 use tokio::time::sleep;
 
 /// Name of the daemon binary this testkit spawns.
-const DAEMON_BINARY: &str = "tessikd";
+pub(crate) const DAEMON_BINARY: &str = "tessikd";
 /// Name of the CLI binary this testkit drives.
 const CLI_BINARY: &str = "tessik";
 /// How often readiness is probed while waiting for the daemon.
@@ -304,13 +312,21 @@ impl Default for TestDaemonConfig {
     }
 }
 
-/// A running `tessikd` child together with its private temporary directory.
+/// A running `tessikd` child together with the directories it owns.
+///
+/// Daemons spawned with [`TestDaemon::spawn`] or
+/// [`TestDaemon::spawn_with`] own a private `TempDir` that holds the socket,
+/// the data directory, and the captured logs. Daemons spawned with
+/// [`TestDaemon::spawn_at`] instead live at the caller's [`DaemonLayout`];
+/// only the private directory holding the captured logs belongs to the
+/// testkit, and the caller's paths are never removed.
 #[derive(Debug)]
 pub struct TestDaemon {
     child: std::process::Child,
-    // Temporary directory owning the socket, data dir, and both captured logs;
-    // removed when dropped.
-    _tempdir: TempDir,
+    // Private temporary directory. For the default modes it owns the socket,
+    // data dir, and both captured logs; for `spawn_at` it holds only the
+    // captured logs. Removed when dropped.
+    _tempdir: Option<TempDir>,
     pid: u32,
     socket: PathBuf,
     data_dir: PathBuf,
@@ -480,99 +496,74 @@ impl TestDaemon {
         let stdout_path = tempdir.path().join("tessikd.stdout.log");
         let stderr_path = tempdir.path().join("tessikd.stderr.log");
 
-        let stdout_file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&stdout_path)?;
-        let stderr_file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&stderr_path)?;
-
-        let mut command = std::process::Command::new(&binary);
-        command
-            .args(&args)
-            .env_clear()
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(stdout_file))
-            .stderr(Stdio::from(stderr_file));
-        for (key, value) in &env {
-            command.env(key, value);
-        }
-
-        let mut child = command.spawn().map_err(|source| TestkitError::Spawn {
-            name: DAEMON_BINARY.to_owned(),
-            source,
-        })?;
-
+        let mut child = spawn_child(&binary, &args, &env, &stdout_path, &stderr_path)?;
         let pid = child.id();
-        let started = Instant::now();
-        let mut last_error = String::from("daemon has not answered contract.version yet");
+        wait_until_ready(&mut child, &socket, &stderr_path).await?;
 
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    let stderr = read_log(&stderr_path).await;
-                    return Err(TestkitError::ExitedEarly {
-                        status: status.to_string(),
-                        stderr,
-                    });
-                }
-                Ok(None) => {}
-                Err(source) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(TestkitError::Spawn {
-                        name: DAEMON_BINARY.to_owned(),
-                        source,
-                    });
-                }
-            }
+        Ok(Self {
+            child,
+            _tempdir: Some(tempdir),
+            pid,
+            socket,
+            data_dir,
+            runtime_dir,
+            xdg_runtime_dir,
+            xdg_data_home,
+            env,
+            stdout_path,
+            stderr_path,
+            cli_binary: config.cli_binary,
+            finished: false,
+        })
+    }
 
-            let remaining = READY_TIMEOUT.saturating_sub(started.elapsed());
-            if remaining.is_zero() {
-                return Err(fail_not_ready(&mut child, &stderr_path, last_error).await);
-            }
+    /// Spawns `tessikd` at a caller-chosen [`DaemonLayout`] and waits until a
+    /// client completes the contract handshake against it.
+    ///
+    /// The daemon is pointed at `layout` with explicit `--socket` and
+    /// `--data-dir` flags and a cleared environment. Readiness and failure
+    /// reporting match [`TestDaemon::spawn_with`]. The testkit does not create
+    /// the caller's directories: the daemon creates missing runtime and data
+    /// directories itself when it starts.
+    ///
+    /// The returned daemon owns only a private temporary directory holding the
+    /// captured stdout and stderr logs. The caller's socket, runtime, and data
+    /// paths are never created, replaced, or removed by the testkit, so they
+    /// survive [`TestDaemon::shutdown`] and `Drop`; a clean shutdown still
+    /// lets the daemon remove its own socket.
+    pub async fn spawn_at(layout: DaemonLayout) -> Result<Self, TestkitError> {
+        let binary = binary_or_override(DAEMON_BINARY, None)?;
 
-            let probe = tokio::time::timeout(remaining, async {
-                // `connect` completes the contract handshake, so a returned
-                // client has already been accepted by the daemon.
-                let client = Client::connect(&socket).await?;
-                let version = client.version().clone();
-                let _ = client.close().await;
-                Ok::<_, ProtocolError>(version)
-            })
-            .await;
+        let log_dir = TempDir::new()?;
+        let stdout_path = log_dir.path().join("tessikd.stdout.log");
+        let stderr_path = log_dir.path().join("tessikd.stderr.log");
 
-            match probe {
-                Ok(Ok(_)) => {
-                    return Ok(Self {
-                        child,
-                        _tempdir: tempdir,
-                        pid,
-                        socket,
-                        data_dir,
-                        runtime_dir,
-                        xdg_runtime_dir,
-                        xdg_data_home,
-                        env,
-                        stdout_path,
-                        stderr_path,
-                        cli_binary: config.cli_binary,
-                        finished: false,
-                    });
-                }
-                Ok(Err(error)) => last_error = error.to_string(),
-                Err(_) => {
-                    let message = format!(
-                        "readiness probe did not finish within {remaining:?} of its budget"
-                    );
-                    return Err(fail_not_ready(&mut child, &stderr_path, message).await);
-                }
-            }
+        let args = vec![
+            OsString::from("--socket"),
+            layout.socket_path().as_os_str().to_owned(),
+            OsString::from("--data-dir"),
+            layout.data_dir().as_os_str().to_owned(),
+        ];
 
-            sleep(READY_POLL_INTERVAL).await;
-        }
+        let mut child = spawn_child(&binary, &args, &[], &stdout_path, &stderr_path)?;
+        let pid = child.id();
+        wait_until_ready(&mut child, layout.socket_path(), &stderr_path).await?;
+
+        Ok(Self {
+            child,
+            _tempdir: Some(log_dir),
+            pid,
+            socket: layout.socket_path().to_path_buf(),
+            data_dir: layout.data_dir().to_path_buf(),
+            runtime_dir: layout.runtime_dir().to_path_buf(),
+            xdg_runtime_dir: None,
+            xdg_data_home: None,
+            env: Vec::new(),
+            stdout_path,
+            stderr_path,
+            cli_binary: None,
+            finished: false,
+        })
     }
 
     /// Path of the Unix socket the daemon listens on.
@@ -588,6 +579,21 @@ impl TestDaemon {
     /// Directory the socket lives in and that the daemon owns at runtime.
     pub fn runtime_dir(&self) -> &Path {
         &self.runtime_dir
+    }
+
+    /// The instance lock file guarding a single daemon per runtime directory.
+    pub fn instance_lock_path(&self) -> PathBuf {
+        self.runtime_dir.join(INSTANCE_LOCK_FILE)
+    }
+
+    /// The file in which the daemon publishes the pid of its process.
+    pub fn pid_file_path(&self) -> PathBuf {
+        self.runtime_dir.join(PID_FILE)
+    }
+
+    /// The lock file serialising concurrent daemon spawns.
+    pub fn spawn_lock_path(&self) -> PathBuf {
+        self.runtime_dir.join(SPAWN_LOCK_FILE)
     }
 
     /// The `XDG_RUNTIME_DIR` the daemon was given, when the mode sets one.
@@ -705,6 +711,36 @@ impl TestDaemon {
             }
         }
     }
+
+    /// Kills the daemon with SIGKILL, reaps it, and returns its exit status.
+    ///
+    /// The socket file itself is not removed, so stale-socket tests can
+    /// exercise recovery. With a caller-owned layout ([`TestDaemon::spawn_at`])
+    /// every path survives; with the testkit's own `TempDir`
+    /// ([`TestDaemon::spawn`] or [`TestDaemon::spawn_with`]) that directory,
+    /// socket included, is removed when `self` drops. The child is marked
+    /// finished before the reap, so `Drop` never signals the pid again even if
+    /// waiting fails.
+    pub async fn hard_kill(mut self) -> Result<ExitStatus, TestkitError> {
+        let kill_error = self.child.kill();
+        // Reaped (or about to be), so Drop must not signal this pid again.
+        self.finished = true;
+
+        if let Err(error) = kill_error {
+            let message = format!("failed to send SIGKILL to pid {}: {error}", self.pid);
+            let stderr = self.stderr().await;
+            return Err(TestkitError::Shutdown { message, stderr });
+        }
+
+        match self.child.wait() {
+            Ok(status) => Ok(status),
+            Err(error) => {
+                let message = format!("failed to reap daemon pid {}: {error}", self.pid);
+                let stderr = self.stderr().await;
+                Err(TestkitError::Shutdown { message, stderr })
+            }
+        }
+    }
 }
 
 impl Drop for TestDaemon {
@@ -716,6 +752,104 @@ impl Drop for TestDaemon {
         // behind. Never panic here, even if the child is already gone.
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+/// Launches `binary` with captured stdout/stderr logs and a cleared
+/// environment, then applies `env` on top.
+fn spawn_child(
+    binary: &Path,
+    args: &[OsString],
+    env: &[(OsString, OsString)],
+    stdout_path: &Path,
+    stderr_path: &Path,
+) -> Result<Child, TestkitError> {
+    let stdout_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(stdout_path)?;
+    let stderr_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(stderr_path)?;
+
+    let mut command = std::process::Command::new(binary);
+    command
+        .args(args)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file));
+    for (key, value) in env {
+        command.env(key, value);
+    }
+
+    command.spawn().map_err(|source| TestkitError::Spawn {
+        name: DAEMON_BINARY.to_owned(),
+        source,
+    })
+}
+
+/// Polls `Client::connect` against `socket` until the handshake succeeds or
+/// the readiness deadline expires.
+///
+/// The connect call completes the contract handshake, so a returned client has
+/// already been accepted by the daemon. On early exit or deadline the child is
+/// killed and reaped, and the captured stderr is reported with the error.
+async fn wait_until_ready(
+    child: &mut Child,
+    socket: &Path,
+    stderr_path: &Path,
+) -> Result<(), TestkitError> {
+    let started = Instant::now();
+    let mut last_error = String::from("daemon has not answered contract.version yet");
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stderr = read_log(stderr_path).await;
+                return Err(TestkitError::ExitedEarly {
+                    status: status.to_string(),
+                    stderr,
+                });
+            }
+            Ok(None) => {}
+            Err(source) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(TestkitError::Spawn {
+                    name: DAEMON_BINARY.to_owned(),
+                    source,
+                });
+            }
+        }
+
+        let remaining = READY_TIMEOUT.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(fail_not_ready(child, stderr_path, last_error).await);
+        }
+
+        let probe = tokio::time::timeout(remaining, async {
+            // `connect` completes the contract handshake, so a returned
+            // client has already been accepted by the daemon.
+            let client = Client::connect(socket).await?;
+            let version = client.version().clone();
+            let _ = client.close().await;
+            Ok::<_, ProtocolError>(version)
+        })
+        .await;
+
+        match probe {
+            Ok(Ok(_)) => return Ok(()),
+            Ok(Err(error)) => last_error = error.to_string(),
+            Err(_) => {
+                let message =
+                    format!("readiness probe did not finish within {remaining:?} of its budget");
+                return Err(fail_not_ready(child, stderr_path, message).await);
+            }
+        }
+
+        sleep(READY_POLL_INTERVAL).await;
     }
 }
 
@@ -734,7 +868,7 @@ async fn fail_not_ready(
     }
 }
 
-async fn read_log(path: &Path) -> String {
+pub(crate) async fn read_log(path: &Path) -> String {
     match tokio::fs::read_to_string(path).await {
         Ok(text) => text,
         Err(error) => format!("<failed to read log {}: {error}>", path.display()),
