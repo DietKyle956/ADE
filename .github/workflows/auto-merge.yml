@@ -14,7 +14,7 @@ on:
     branches: [working]
 
 permissions:
-  contents: read
+  contents: write
   pull-requests: write
 
 concurrency:
