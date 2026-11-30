@@ -30,10 +30,17 @@ impl Client {
         let stream = UnixStream::connect(path.as_ref()).await.map_err(|error| {
             ProtocolError::new(
                 ErrorCode::DaemonUnavailable,
-                format!("failed to connect to daemon at {}: {error}", path.as_ref().display()),
+                format!(
+                    "failed to connect to daemon at {}: {error}",
+                    path.as_ref().display()
+                ),
             )
         })?;
-        Ok(Self { stream: BufReader::new(stream), next_id: 1, timeout: DEFAULT_TIMEOUT })
+        Ok(Self {
+            stream: BufReader::new(stream),
+            next_id: 1,
+            timeout: DEFAULT_TIMEOUT,
+        })
     }
 
     /// Overrides how long each write and read may take.
@@ -55,7 +62,10 @@ impl Client {
             Ok(Ok(())) => {}
             Ok(Err(error)) => return Err(frame_error(error)),
             Err(_) => {
-                return Err(ProtocolError::new(ErrorCode::Timeout, "timed out writing request"));
+                return Err(ProtocolError::new(
+                    ErrorCode::Timeout,
+                    "timed out writing request",
+                ));
             }
         }
 
@@ -69,7 +79,10 @@ impl Client {
             }
             Ok(Err(error)) => return Err(frame_error(error)),
             Err(_) => {
-                return Err(ProtocolError::new(ErrorCode::Timeout, "timed out waiting for response"));
+                return Err(ProtocolError::new(
+                    ErrorCode::Timeout,
+                    "timed out waiting for response",
+                ));
             }
         };
 
@@ -88,7 +101,11 @@ impl Client {
                 .and_then(|name| name.parse::<ErrorCode>().ok())
                 .or_else(|| ErrorCode::from_wire_code(error.code))
                 .unwrap_or(ErrorCode::Internal);
-            return Err(ProtocolError { code, message: error.message, data: Some(error.data) });
+            return Err(ProtocolError {
+                code,
+                message: error.message,
+                data: Some(error.data),
+            });
         }
 
         if response.id != Some(id) {
@@ -97,7 +114,10 @@ impl Client {
 
         let result = response.result.unwrap_or(Value::Null);
         serde_json::from_value(result).map_err(|error| {
-            ProtocolError::new(ErrorCode::Internal, format!("unexpected result shape: {error}"))
+            ProtocolError::new(
+                ErrorCode::Internal,
+                format!("unexpected result shape: {error}"),
+            )
         })
     }
 
@@ -109,16 +129,25 @@ impl Client {
     /// Shuts down the write half of the connection.
     pub async fn close(mut self) -> Result<(), ProtocolError> {
         self.stream.get_mut().shutdown().await.map_err(|error| {
-            ProtocolError::new(ErrorCode::Io, format!("failed to close connection: {error}"))
+            ProtocolError::new(
+                ErrorCode::Io,
+                format!("failed to close connection: {error}"),
+            )
         })
     }
 }
 
 fn frame_error(error: FrameError) -> ProtocolError {
     match error {
-        FrameError::TooLarge => ProtocolError::new(ErrorCode::FrameTooLarge, "frame exceeds the 1 MiB limit"),
-        FrameError::Io(source) => ProtocolError::new(ErrorCode::Io, format!("frame I/O failed: {source}")),
-        FrameError::Json(source) => ProtocolError::new(ErrorCode::Internal, format!("frame JSON failed: {source}")),
+        FrameError::TooLarge => {
+            ProtocolError::new(ErrorCode::FrameTooLarge, "frame exceeds the 1 MiB limit")
+        }
+        FrameError::Io(source) => {
+            ProtocolError::new(ErrorCode::Io, format!("frame I/O failed: {source}"))
+        }
+        FrameError::Json(source) => {
+            ProtocolError::new(ErrorCode::Internal, format!("frame JSON failed: {source}"))
+        }
     }
 }
 

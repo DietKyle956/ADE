@@ -10,14 +10,22 @@ use tessik_testkit::binary;
 
 fn run(args: &[&str]) -> Output {
     let path = binary("tessik-mcp").expect("tessik-mcp binary should be built");
-    Command::new(path).args(args).output().expect("tessik-mcp should run")
+    Command::new(path)
+        .args(args)
+        .output()
+        .expect("tessik-mcp should run")
 }
 
 #[test]
 fn mcp_version_prints_package_version() {
     let output = run(&["--version"]);
 
-    assert_eq!(output.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert_eq!(output.stdout, b"tessik-mcp 0.1.0\n");
 }
 
@@ -29,7 +37,10 @@ fn mcp_without_version_exits_two() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stderr.trim().is_empty(), "expected a diagnostic on stderr");
     let diagnostic = stderr.to_lowercase();
-    assert!(diagnostic.contains("--version"), "stderr should point at --version: {stderr}");
+    assert!(
+        diagnostic.contains("--version"),
+        "stderr should point at --version: {stderr}"
+    );
     assert!(
         diagnostic.contains("not implemented"),
         "stderr should say the stdio server is not implemented: {stderr}"
@@ -44,5 +55,8 @@ fn mcp_rejects_other_invocations_exits_two() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stderr.trim().is_empty(), "expected a diagnostic on stderr");
     let diagnostic = stderr.to_lowercase();
-    assert!(diagnostic.contains("--version"), "stderr should point at --version: {stderr}");
+    assert!(
+        diagnostic.contains("--version"),
+        "stderr should point at --version: {stderr}"
+    );
 }

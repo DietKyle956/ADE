@@ -49,7 +49,10 @@ impl Method {
 
     /// Parses a wire method name.
     pub fn from_name(name: &str) -> Option<Self> {
-        ALL_METHODS.iter().copied().find(|method| method.as_str() == name)
+        ALL_METHODS
+            .iter()
+            .copied()
+            .find(|method| method.as_str() == name)
     }
 }
 

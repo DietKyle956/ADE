@@ -87,7 +87,10 @@ pub fn binary(name: &str) -> Result<PathBuf, TestkitError> {
         .and_then(Path::parent)
         .map(|target_dir| target_dir.join(&file_name))
         .unwrap_or_else(|| PathBuf::from(&file_name));
-    Err(TestkitError::MissingBinary { name: name.to_owned(), path: expected })
+    Err(TestkitError::MissingBinary {
+        name: name.to_owned(),
+        path: expected,
+    })
 }
 
 /// A running `tessikd` child together with its private temporary workspace.
@@ -128,7 +131,10 @@ impl TestDaemon {
             .stderr(Stdio::from(stderr_file))
             .kill_on_drop(true)
             .spawn()
-            .map_err(|source| TestkitError::Spawn { name: DAEMON_BINARY.to_owned(), source })?;
+            .map_err(|source| TestkitError::Spawn {
+                name: DAEMON_BINARY.to_owned(),
+                source,
+            })?;
 
         let pid = child.id().ok_or_else(|| TestkitError::Spawn {
             name: DAEMON_BINARY.to_owned(),
@@ -142,7 +148,10 @@ impl TestDaemon {
                 source,
             })? {
                 let stderr = read_stderr(&stderr_path).await;
-                return Err(TestkitError::ExitedEarly { status: status.to_string(), stderr });
+                return Err(TestkitError::ExitedEarly {
+                    status: status.to_string(),
+                    stderr,
+                });
             }
 
             let remaining = READY_TIMEOUT.saturating_sub(started.elapsed());
@@ -167,12 +176,15 @@ impl TestDaemon {
                 }
                 Ok(Err(error)) => {
                     if started.elapsed() >= READY_TIMEOUT {
-                        return Err(fail_not_ready(&mut child, &stderr_path, error.to_string()).await);
+                        return Err(
+                            fail_not_ready(&mut child, &stderr_path, error.to_string()).await
+                        );
                     }
                 }
                 Err(_) => {
-                    let message =
-                        format!("readiness probe did not finish within {remaining:?} of its budget");
+                    let message = format!(
+                        "readiness probe did not finish within {remaining:?} of its budget"
+                    );
                     return Err(fail_not_ready(&mut child, &stderr_path, message).await);
                 }
             }
@@ -231,8 +243,7 @@ impl TestDaemon {
             Err(_) => {
                 let _ = self.child.start_kill();
                 let _ = self.child.wait().await;
-                let message =
-                    format!("daemon did not exit within {SHUTDOWN_TIMEOUT:?} of SIGTERM");
+                let message = format!("daemon did not exit within {SHUTDOWN_TIMEOUT:?} of SIGTERM");
                 let stderr = self.stderr().await;
                 return Err(TestkitError::Shutdown { message, stderr });
             }
@@ -245,8 +256,10 @@ impl TestDaemon {
         }
 
         if self.socket.exists() {
-            let message =
-                format!("daemon left its socket at {} after shutdown", self.socket.display());
+            let message = format!(
+                "daemon left its socket at {} after shutdown",
+                self.socket.display()
+            );
             let stderr = self.stderr().await;
             return Err(TestkitError::Shutdown { message, stderr });
         }
@@ -259,7 +272,11 @@ async fn fail_not_ready(child: &mut Child, stderr_path: &Path, last_error: Strin
     let _ = child.start_kill();
     let _ = child.wait().await;
     let stderr = read_stderr(stderr_path).await;
-    TestkitError::ReadyTimeout { timeout: READY_TIMEOUT, last_error, stderr }
+    TestkitError::ReadyTimeout {
+        timeout: READY_TIMEOUT,
+        last_error,
+        stderr,
+    }
 }
 
 async fn read_stderr(path: &Path) -> String {

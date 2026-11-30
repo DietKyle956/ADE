@@ -5,8 +5,7 @@
 //! code instead of terminating so the behavior stays testable.
 
 /// Diagnostic printed for every invocation that is not `--version`.
-const UNSUPPORTED: &str =
-    "tessik-mcp: the MCP stdio server is not implemented in this build; only --version is supported";
+const UNSUPPORTED: &str = "tessik-mcp: the MCP stdio server is not implemented in this build; only --version is supported";
 
 /// Runs the CLI with the given arguments (excluding the program name).
 ///

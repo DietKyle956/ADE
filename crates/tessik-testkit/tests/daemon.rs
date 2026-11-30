@@ -9,10 +9,15 @@ use tessik_testkit::TestDaemon;
 
 #[tokio::test]
 async fn daemon_serves_contract_version_over_unix_socket() {
-    let daemon = TestDaemon::spawn().await.expect("daemon should become ready");
+    let daemon = TestDaemon::spawn()
+        .await
+        .expect("daemon should become ready");
     let mut client = daemon.connect().await.expect("typed client should connect");
 
-    let version = client.contract_version().await.expect("contract.version should succeed");
+    let version = client
+        .contract_version()
+        .await
+        .expect("contract.version should succeed");
     assert_eq!(
         version,
         ContractVersion {
@@ -24,18 +29,33 @@ async fn daemon_serves_contract_version_over_unix_socket() {
     );
 
     client.close().await.expect("client should close cleanly");
-    daemon.shutdown().await.expect("daemon should shut down cleanly");
+    daemon
+        .shutdown()
+        .await
+        .expect("daemon should shut down cleanly");
 }
 
 #[tokio::test]
 async fn daemon_shuts_down_cleanly_on_sigterm_and_removes_socket() {
-    let daemon = TestDaemon::spawn().await.expect("daemon should become ready");
+    let daemon = TestDaemon::spawn()
+        .await
+        .expect("daemon should become ready");
     let socket = daemon.socket_path().to_path_buf();
 
     let mut client = daemon.connect().await.expect("typed client should connect");
-    client.contract_version().await.expect("contract.version should succeed");
+    client
+        .contract_version()
+        .await
+        .expect("contract.version should succeed");
     client.close().await.expect("client should close cleanly");
 
-    daemon.shutdown().await.expect("daemon should shut down cleanly");
-    assert!(!socket.exists(), "daemon left its socket behind at {}", socket.display());
+    daemon
+        .shutdown()
+        .await
+        .expect("daemon should shut down cleanly");
+    assert!(
+        !socket.exists(),
+        "daemon left its socket behind at {}",
+        socket.display()
+    );
 }

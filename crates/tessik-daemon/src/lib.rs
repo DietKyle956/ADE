@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::Parser;
-use tessik_protocol::{ContractVersion, ErrorCode, Method, Request, Response, read_frame, write_frame};
+use tessik_protocol::{
+    ContractVersion, ErrorCode, Method, Request, Response, read_frame, write_frame,
+};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
@@ -74,10 +76,15 @@ pub enum DaemonError {
 pub async fn run(args: Args) -> Result<(), DaemonError> {
     tokio::fs::create_dir_all(&args.data_dir)
         .await
-        .map_err(|source| DaemonError::DataDir { path: args.data_dir.clone(), source })?;
+        .map_err(|source| DaemonError::DataDir {
+            path: args.data_dir.clone(),
+            source,
+        })?;
 
-    let listener = UnixListener::bind(&args.socket)
-        .map_err(|source| DaemonError::Bind { path: args.socket.clone(), source })?;
+    let listener = UnixListener::bind(&args.socket).map_err(|source| DaemonError::Bind {
+        path: args.socket.clone(),
+        source,
+    })?;
 
     let mut sigterm =
         signal(SignalKind::terminate()).map_err(|source| DaemonError::Signal { source })?;
@@ -103,9 +110,7 @@ pub async fn run(args: Args) -> Result<(), DaemonError> {
 
     drop(listener);
 
-    let drain = async {
-        while connections.join_next().await.is_some() {}
-    };
+    let drain = async { while connections.join_next().await.is_some() {} };
     if timeout(DRAIN_TIMEOUT, drain).await.is_err() {
         connections.shutdown().await;
     }
@@ -118,7 +123,10 @@ async fn remove_socket(path: &Path) -> Result<(), DaemonError> {
     match tokio::fs::remove_file(path).await {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(DaemonError::RemoveSocket { path: path.to_path_buf(), source }),
+        Err(source) => Err(DaemonError::RemoveSocket {
+            path: path.to_path_buf(),
+            source,
+        }),
     }
 }
 

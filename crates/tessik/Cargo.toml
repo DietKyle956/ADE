@@ -15,3 +15,4 @@ path = "src/main.rs"
 tessik-protocol.workspace = true
 tokio.workspace = true
 clap.workspace = true
+thiserror.workspace = true

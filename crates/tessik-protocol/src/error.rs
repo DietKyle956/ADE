@@ -100,7 +100,9 @@ impl<'de> Deserialize<'de> for ErrorCode {
         let name = String::deserialize(deserializer)?;
         match name.parse() {
             Ok(code) => Ok(code),
-            Err(()) => Err(serde::de::Error::custom(format!("unknown error code: {name}"))),
+            Err(()) => Err(serde::de::Error::custom(format!(
+                "unknown error code: {name}"
+            ))),
         }
     }
 }
@@ -129,11 +131,19 @@ pub struct ProtocolError {
 
 impl ProtocolError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into(), data: None }
+        Self {
+            code,
+            message: message.into(),
+            data: None,
+        }
     }
 
     pub fn with_data(code: ErrorCode, message: impl Into<String>, data: serde_json::Value) -> Self {
-        Self { code, message: message.into(), data: Some(data) }
+        Self {
+            code,
+            message: message.into(),
+            data: Some(data),
+        }
     }
 }
 

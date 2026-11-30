@@ -30,22 +30,34 @@ static TOOLS: LazyLock<[ToolDefinition; TOOL_COUNT]> = LazyLock::new(|| {
         ToolDefinition {
             name: "session_create",
             description: "Create a new browser session and return its identifier.",
-            input_schema: schema(json!({ "name": { "type": "string", "description": "Optional session label." } }), &[]),
+            input_schema: schema(
+                json!({ "name": { "type": "string", "description": "Optional session label." } }),
+                &[],
+            ),
         },
         ToolDefinition {
             name: "session_end",
             description: "End a session and release its resources.",
-            input_schema: schema(json!({ "session_id": { "type": "string", "format": "uuid" } }), &["session_id"]),
+            input_schema: schema(
+                json!({ "session_id": { "type": "string", "format": "uuid" } }),
+                &["session_id"],
+            ),
         },
         ToolDefinition {
             name: "session_get",
             description: "Read the current state of a session.",
-            input_schema: schema(json!({ "session_id": { "type": "string", "format": "uuid" } }), &["session_id"]),
+            input_schema: schema(
+                json!({ "session_id": { "type": "string", "format": "uuid" } }),
+                &["session_id"],
+            ),
         },
         ToolDefinition {
             name: "navigate",
             description: "Navigate the session to a URL.",
-            input_schema: schema(json!({ "url": { "type": "string", "format": "uri" } }), &["url"]),
+            input_schema: schema(
+                json!({ "url": { "type": "string", "format": "uri" } }),
+                &["url"],
+            ),
         },
         ToolDefinition {
             name: "click",
@@ -66,7 +78,10 @@ static TOOLS: LazyLock<[ToolDefinition; TOOL_COUNT]> = LazyLock::new(|| {
         ToolDefinition {
             name: "press",
             description: "Press a single key or key combination.",
-            input_schema: schema(json!({ "key": { "type": "string", "description": "Key name, e.g. Enter." } }), &["key"]),
+            input_schema: schema(
+                json!({ "key": { "type": "string", "description": "Key name, e.g. Enter." } }),
+                &["key"],
+            ),
         },
         ToolDefinition {
             name: "wait",
@@ -82,7 +97,10 @@ static TOOLS: LazyLock<[ToolDefinition; TOOL_COUNT]> = LazyLock::new(|| {
         ToolDefinition {
             name: "snapshot",
             description: "Capture a snapshot of the current page state.",
-            input_schema: schema(json!({ "name": { "type": "string", "description": "Optional snapshot label." } }), &[]),
+            input_schema: schema(
+                json!({ "name": { "type": "string", "description": "Optional snapshot label." } }),
+                &[],
+            ),
         },
         ToolDefinition {
             name: "report",
