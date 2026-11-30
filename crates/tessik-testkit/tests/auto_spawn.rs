@@ -198,6 +198,40 @@ async fn auto_spawn_uses_fresh_paths_per_instance() {
     );
 }
 
+#[tokio::test]
+async fn auto_spawn_can_stop_a_daemon_by_socket_alone() {
+    let daemon = AutoDaemon::spawn()
+        .await
+        .expect("detached daemon should become ready");
+    let pid = daemon.pid();
+    let socket = daemon.socket_path().to_path_buf();
+
+    // Only the socket path crosses the boundary: no struct, no pid, no child.
+    AutoDaemon::stop_at_socket(&socket)
+        .await
+        .expect("socket-only stop should stop the detached daemon");
+
+    let (probe, probe_error) = probe_pid(pid);
+    assert_eq!(
+        probe, -1,
+        "daemon pid {pid} survived a socket-only stop; no process should remain"
+    );
+    assert_eq!(
+        probe_error.raw_os_error(),
+        Some(libc::ESRCH),
+        "expected ESRCH for socket-stopped daemon pid {pid}, got {probe_error}"
+    );
+    assert!(
+        !socket.exists(),
+        "socket {} survived a socket-only stop of daemon pid {pid}",
+        socket.display()
+    );
+
+    // The daemon was already stopped and reaped, so dropping the guard must
+    // not signal the pid again; it only removes its own temporary root.
+    drop(daemon);
+}
+
 /// What the panicking thread reports about the daemon it started.
 struct StartedDaemon {
     pid: u32,

@@ -5,7 +5,9 @@
 //! contract handshake before reporting success. It never keeps a
 //! [`std::process::Child`]: a named reaper thread owns the child and reports
 //! its exit status over a channel, so [`AutoDaemon::stop`] signals the recorded
-//! pid and confirms the process exited and removed its socket. Dropping an
+//! pid and confirms the process exited and removed its socket.
+//! [`AutoDaemon::stop_at_socket`] covers a daemon addressed only by its socket,
+//! recovering the pid from `SO_PEERCRED` without any stored handle. Dropping an
 //! unstopped daemon sends `SIGKILL` and removes the temporary root so a
 //! panicking test still leaves no process or files behind.
 
@@ -19,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 use tessik_protocol::Client;
+use tessik_protocol::paths::DAEMON_LOG_FILE;
 use tokio::time::sleep;
 
 use crate::TestkitError;
@@ -125,7 +128,7 @@ impl AutoDaemon {
         loop {
             match exits.try_recv() {
                 Ok(Ok(status)) => {
-                    let stderr = read_log(&log_path).await;
+                    let stderr = crate::read_log(&log_path).await;
                     return Err(TestkitError::ExitedEarly {
                         status: status.to_string(),
                         stderr,
@@ -153,7 +156,7 @@ impl AutoDaemon {
             let remaining = crate::READY_TIMEOUT.saturating_sub(started.elapsed());
             if remaining.is_zero() {
                 kill_and_reap(pid, &exits);
-                let stderr = read_log(&log_path).await;
+                let stderr = crate::read_log(&log_path).await;
                 return Err(TestkitError::ReadyTimeout {
                     timeout: crate::READY_TIMEOUT,
                     last_error,
@@ -185,7 +188,7 @@ impl AutoDaemon {
                 Ok(Err(error)) => last_error = error.to_string(),
                 Err(_) => {
                     kill_and_reap(pid, &exits);
-                    let stderr = read_log(&log_path).await;
+                    let stderr = crate::read_log(&log_path).await;
                     let last_error = format!("readiness probe timed out after {remaining:?}");
                     return Err(TestkitError::ReadyTimeout {
                         timeout: crate::READY_TIMEOUT,
@@ -241,7 +244,7 @@ impl AutoDaemon {
 
     /// Captured stderr of the detached daemon, used in failure messages.
     pub async fn stderr(&self) -> String {
-        read_log(&self.log_path).await
+        crate::read_log(&self.log_path).await
     }
 
     /// Sends `SIGTERM` by pid, confirms exit and socket removal, and never
@@ -298,6 +301,69 @@ impl AutoDaemon {
         }
 
         Ok(status)
+    }
+
+    /// Stops a daemon addressed only by its socket, without any `Child` handle.
+    ///
+    /// Connects to the socket, reads the peer pid from `SO_PEERCRED`, sends
+    /// `SIGTERM`, then polls for up to [`crate::SHUTDOWN_TIMEOUT`] until both
+    /// the socket file and the process disappear. A process that outlives that
+    /// timeout is `SIGKILL`ed, polled once more for the same timeout, and
+    /// reported as a [`crate::TestkitError::Shutdown`]. `Ok(())` is returned
+    /// only when the socket file is gone and `kill(pid, 0)` reports `ESRCH`, so
+    /// this can stop a daemon whose spawning scope has already ended.
+    pub async fn stop_at_socket(socket: impl AsRef<Path>) -> Result<(), crate::TestkitError> {
+        let socket = socket.as_ref();
+
+        let stream = match tokio::net::UnixStream::connect(socket).await {
+            Ok(stream) => stream,
+            Err(error) => {
+                let message = format!("failed to connect to socket {}: {error}", socket.display());
+                return Err(shutdown_error(message, socket).await);
+            }
+        };
+        let pid = match stream.peer_cred().and_then(|cred| {
+            cred.pid()
+                .map(|pid| Ok(pid as u32))
+                .unwrap_or_else(|| Err(io::Error::other("peer credentials report no pid")))
+        }) {
+            Ok(pid) => pid,
+            Err(error) => {
+                let message = format!(
+                    "failed to read peer credentials from socket {}: {error}",
+                    socket.display()
+                );
+                return Err(shutdown_error(message, socket).await);
+            }
+        };
+        drop(stream);
+
+        if let Err(error) = signal(pid, libc::SIGTERM) {
+            let message = format!(
+                "failed to send SIGTERM to daemon pid {pid} at {}: {error}",
+                socket.display()
+            );
+            return Err(shutdown_error(message, socket).await);
+        }
+
+        if wait_gone(socket, pid, crate::SHUTDOWN_TIMEOUT).await {
+            return Ok(());
+        }
+
+        let _ = signal(pid, libc::SIGKILL);
+        if wait_gone(socket, pid, crate::SHUTDOWN_TIMEOUT).await {
+            let message = format!(
+                "daemon pid {pid} ignored SIGTERM for {:?} and was killed",
+                crate::SHUTDOWN_TIMEOUT
+            );
+            return Err(shutdown_error(message, socket).await);
+        }
+
+        let message = format!(
+            "daemon pid {pid} did not exit within {:?} of SIGTERM or SIGKILL",
+            crate::SHUTDOWN_TIMEOUT
+        );
+        Err(shutdown_error(message, socket).await)
     }
 
     /// `SIGTERM`s the daemon and escalates to `SIGKILL` if it does not exit.
@@ -406,12 +472,65 @@ impl Drop for AutoDaemon {
     }
 }
 
+/// Builds a shutdown failure carrying the daemon log nearest `socket`.
+async fn shutdown_error(message: String, socket: &Path) -> TestkitError {
+    TestkitError::Shutdown {
+        message,
+        stderr: sibling_log(socket).await,
+    }
+}
+
+/// Reads the daemon log beside `socket`, or an empty string when none exists.
+///
+/// The log normally lives in the data directory, whose relationship to the
+/// socket depends on the layout: `runtime/../data` for the conventional
+/// `root/runtime` + `root/data` split, and `runtime/data` as a direct
+/// fallback. A socket with no parent has no discoverable log.
+async fn sibling_log(socket: &Path) -> String {
+    let Some(runtime_dir) = socket.parent() else {
+        return String::new();
+    };
+    let mut candidates = vec![runtime_dir.join(DAEMON_LOG_FILE)];
+    if let Some(root) = runtime_dir.parent() {
+        candidates.push(root.join("data").join(DAEMON_LOG_FILE));
+    }
+    candidates.push(runtime_dir.join("data").join(DAEMON_LOG_FILE));
+    for path in candidates {
+        if path.is_file() {
+            return crate::read_log(&path).await;
+        }
+    }
+    String::new()
+}
+
+/// Polls until `socket` is gone and `pid` reports `ESRCH`, or `timeout` elapses.
+async fn wait_gone(socket: &Path, pid: u32, timeout: Duration) -> bool {
+    let started = Instant::now();
+    loop {
+        if !socket.exists() && pid_is_gone(pid) {
+            return true;
+        }
+        if started.elapsed() >= timeout {
+            return false;
+        }
+        sleep(crate::SHUTDOWN_POLL_INTERVAL).await;
+    }
+}
+
+/// Returns whether signal 0 reports `ESRCH`, meaning `pid` names no process.
+fn pid_is_gone(pid: u32) -> bool {
+    // SAFETY: signal 0 performs no permission or delivery check beyond pid
+    // validity; it delivers nothing and touches no memory.
+    (unsafe { libc::kill(pid as libc::pid_t, 0) }) == -1
+        && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
 /// Sends `signal` to `pid`, treating an already-gone process as success.
 fn signal(pid: u32, signal: libc::c_int) -> io::Result<()> {
-    // SAFETY: `pid` comes from a child this value spawned and has not reaped,
-    // so the pid cannot have been recycled while the reaper is pending. Signal
-    // 0 and SIGKILL/SIGTERM perform no memory-unsafe work.
-    if unsafe { libc::kill(pid as libc::pid_t, signal) } == 0 {
+    // SAFETY: `pid` names either a child this value spawned and has not reaped
+    // or the daemon read from the socket's peer credentials; in both cases
+    // signal 0 and SIGKILL/SIGTERM perform no memory-unsafe work.
+    if (unsafe { libc::kill(pid as libc::pid_t, signal) }) == 0 {
         return Ok(());
     }
     let error = io::Error::last_os_error();
@@ -442,12 +561,4 @@ fn kill_and_reap(pid: u32, exits: &Receiver<io::Result<ExitStatus>>) {
 /// the tiny race between the reaper's `wait` returning and its send.
 fn already_reaped(exits: &Receiver<io::Result<ExitStatus>>) -> bool {
     matches!(exits.try_recv(), Ok(Ok(_)))
-}
-
-/// Reads the daemon log, reporting a read failure inline rather than hiding it.
-async fn read_log(path: &Path) -> String {
-    match tokio::fs::read_to_string(path).await {
-        Ok(text) => text,
-        Err(error) => format!("<failed to read log {}: {error}>", path.display()),
-    }
 }

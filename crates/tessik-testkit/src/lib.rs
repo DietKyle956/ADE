@@ -714,10 +714,13 @@ impl TestDaemon {
 
     /// Kills the daemon with SIGKILL, reaps it, and returns its exit status.
     ///
-    /// The socket file is deliberately left on disk so stale-socket tests can
-    /// exercise recovery, and the caller's directories are never removed. The
-    /// child is marked finished before the reap, so `Drop` never signals the
-    /// pid again even if waiting fails.
+    /// The socket file itself is not removed, so stale-socket tests can
+    /// exercise recovery. With a caller-owned layout ([`TestDaemon::spawn_at`])
+    /// every path survives; with the testkit's own `TempDir`
+    /// ([`TestDaemon::spawn`] or [`TestDaemon::spawn_with`]) that directory,
+    /// socket included, is removed when `self` drops. The child is marked
+    /// finished before the reap, so `Drop` never signals the pid again even if
+    /// waiting fails.
     pub async fn hard_kill(mut self) -> Result<ExitStatus, TestkitError> {
         let kill_error = self.child.kill();
         // Reaped (or about to be), so Drop must not signal this pid again.
@@ -865,7 +868,7 @@ async fn fail_not_ready(
     }
 }
 
-async fn read_log(path: &Path) -> String {
+pub(crate) async fn read_log(path: &Path) -> String {
     match tokio::fs::read_to_string(path).await {
         Ok(text) => text,
         Err(error) => format!("<failed to read log {}: {error}>", path.display()),
