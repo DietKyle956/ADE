@@ -1,9 +1,11 @@
 # AGENTS.md
 
-ADE is the execution and verification infrastructure for autonomous software
-development. This is a Rust crate. Read
-`Product Brief Agentic Development Environment (ADE).md` for product context;
-V1 scope and architecture are not settled yet.
+Tessik is the execution and verification infrastructure for autonomous software
+development. This is a Rust crate. Read `Product Brief Tessik.md` for product
+context; V1 scope is set in the brief and implementation is in progress.
+
+The Curved project key remains `ADE` after the product rename; issue keys and
+branch names keep the `ADE-` prefix.
 
 This file is the startup path and the hard constraints. It is a directory page,
 not a manual. Keep it accurate; do not let it drift from the automation in

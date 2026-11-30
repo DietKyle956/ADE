@@ -1,0 +1,3 @@
+# Browser interaction is primitives over an accessibility tree; the call log is the replay
+
+A declarative verification script would be deterministic and cheap on round trips, but it is a second language to design, document, and maintain, and it breaks whenever the app's DOM moves. The Agent instead drives a small primitive set (navigate, click, type, press, wait, snapshot), each acting on stable refs from an accessibility-tree snapshot, so the Agent never authors CSS selectors. The recorded primitive call log plus checkpoint Snapshots constitutes the replay record, so no separate scripting language exists. Consequence: replay is derived from real executions rather than authored flows; adding a declarative flow DSL later requires superseding this decision.
