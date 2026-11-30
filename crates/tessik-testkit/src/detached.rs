@@ -306,12 +306,14 @@ impl AutoDaemon {
     /// Stops a daemon addressed only by its socket, without any `Child` handle.
     ///
     /// Connects to the socket, reads the peer pid from `SO_PEERCRED`, sends
-    /// `SIGTERM`, then polls for up to [`crate::SHUTDOWN_TIMEOUT`] until both
-    /// the socket file and the process disappear. A process that outlives that
-    /// timeout is `SIGKILL`ed, polled once more for the same timeout, and
-    /// reported as a [`crate::TestkitError::Shutdown`]. `Ok(())` is returned
-    /// only when the socket file is gone and `kill(pid, 0)` reports `ESRCH`, so
-    /// this can stop a daemon whose spawning scope has already ended.
+    /// `SIGTERM`, then polls until both the socket file and the process
+    /// disappear. The budget is up to two `SHUTDOWN_TIMEOUT` windows: one after
+    /// `SIGTERM`, and one after an escalating `SIGKILL`. A process that
+    /// outlives both is reported as a `TestkitError::Shutdown`. `Ok(())` is
+    /// returned only when the socket file is gone and `kill(pid, 0)` reports
+    /// `ESRCH`, so this can stop a daemon whose spawning scope has already
+    /// ended. The pid check assumes the daemon's OS parent reaps it after exit;
+    /// an unreaped zombie is reported as a timeout even though it has stopped.
     pub async fn stop_at_socket(socket: impl AsRef<Path>) -> Result<(), crate::TestkitError> {
         let socket = socket.as_ref();
 
@@ -482,10 +484,12 @@ async fn shutdown_error(message: String, socket: &Path) -> TestkitError {
 
 /// Reads the daemon log beside `socket`, or an empty string when none exists.
 ///
-/// The log normally lives in the data directory, whose relationship to the
-/// socket depends on the layout: `runtime/../data` for the conventional
-/// `root/runtime` + `root/data` split, and `runtime/data` as a direct
-/// fallback. A socket with no parent has no discoverable log.
+/// Only the socket path is available, so the log location is a best-effort
+/// guess over the layouts the testkit supports, tried in order:
+/// `runtime_dir/daemon.log` (log in the runtime dir), `runtime_dir/../data/`
+/// (the conventional `root/runtime` + `root/data` split), and
+/// `runtime_dir/data/` (data directory nested under the runtime one). A socket
+/// with no parent has no discoverable log.
 async fn sibling_log(socket: &Path) -> String {
     let Some(runtime_dir) = socket.parent() else {
         return String::new();
