@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use tessik_protocol::{MAX_FRAME_SIZE, Response};
+use tessik_protocol::{ContractVersion, MAX_FRAME_SIZE, Outcome, Response};
 use tessik_testkit::TestDaemon;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -15,8 +15,9 @@ use tokio::net::UnixStream;
 /// How long a test waits for the daemon to answer or close a connection.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The valid request used as the payload of each frame under test.
-const REQUEST: &str = r#"{"jsonrpc":"2.0","id":1,"method":"contract.version","params":{}}"#;
+/// The valid handshake request used as the payload of each frame under test.
+const REQUEST: &str =
+    r#"{"jsonrpc":"2.0","id":1,"method":"contract.version","params":{"client_protocol_major":1}}"#;
 
 /// Reads one newline-delimited response, returning the raw bytes read.
 async fn read_response_line(reader: &mut BufReader<UnixStream>) -> Vec<u8> {
@@ -53,14 +54,11 @@ async fn write_frame_and_read_response(
 /// Proves the daemon survived a misbehaving raw connection by opening a fresh
 /// typed connection and completing the `contract.version` handshake.
 async fn assert_daemon_survives(daemon: &TestDaemon) {
-    let mut client = daemon
+    let client = daemon
         .connect()
         .await
         .expect("a fresh connection should still work");
-    client
-        .contract_version()
-        .await
-        .expect("daemon should survive one oversized frame");
+    assert_eq!(client.version().clone(), ContractVersion::current());
     client.close().await.expect("client should close cleanly");
 }
 
@@ -94,10 +92,20 @@ async fn exactly_max_frame_is_accepted() {
         "expected success, got {:?}",
         response.error
     );
-    assert!(
-        response.result.is_some(),
-        "expected a contract.version result"
+    let result = response
+        .result
+        .expect("expected a contract.version result envelope");
+    assert_eq!(
+        result.get("status").and_then(serde_json::Value::as_str),
+        Some("ok"),
+        "expected an ok envelope, got {result:?}"
     );
+    let envelope: Outcome<ContractVersion> =
+        serde_json::from_value(result).expect("result should decode as an envelope");
+    match envelope {
+        Outcome::Ok { data } => assert_eq!(data, ContractVersion::current()),
+        other => panic!("expected an ok envelope, got {other:?}"),
+    }
 
     drop(reader);
     daemon
@@ -119,7 +127,7 @@ async fn oversized_frame_with_recoverable_id_returns_frame_too_large_and_daemon_
     // the padding string carries the line well past the limit.
     let padding = "a".repeat(MAX_FRAME_SIZE);
     let line = format!(
-        r#"{{"jsonrpc":"2.0","id":7,"method":"contract.version","params":{{}},"pad":"{padding}"}}"#
+        r#"{{"jsonrpc":"2.0","id":7,"method":"contract.version","params":{{"client_protocol_major":1}},"pad":"{padding}"}}"#
     );
     assert!(line.len() + 1 > MAX_FRAME_SIZE);
 
@@ -157,7 +165,7 @@ async fn oversized_frame_without_recoverable_id_closes_connection_logs_and_daemo
     // log and drop this connection.
     let padding = "a".repeat(MAX_FRAME_SIZE);
     let line = format!(
-        r#"{{"jsonrpc":"2.0","method":"contract.version","params":{{}},"pad":"{padding}"}}"#
+        r#"{{"jsonrpc":"2.0","method":"contract.version","params":{{"client_protocol_major":1}},"pad":"{padding}"}}"#
     );
     assert!(line.len() + 1 > MAX_FRAME_SIZE);
 

@@ -11,9 +11,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::Parser;
+use serde_json::Value;
 use tessik_protocol::{
-    ContractVersion, ErrorCode, FrameError, Method, PathInputs, Request, Response, init_logging,
-    read_frame, resolve, write_frame,
+    ContractVersion, ContractVersionParams, ErrorCode, FrameError, Method, NOT_IMPLEMENTED,
+    Outcome, PathInputs, Request, Response, ToolError, init_logging, read_frame, resolve,
+    write_frame,
 };
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -254,6 +256,7 @@ async fn remove_socket(path: &Path) -> Result<(), DaemonError> {
 async fn serve_connection(stream: UnixStream) {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
+    let mut negotiated = false;
 
     loop {
         let frame = match read_frame(&mut reader).await {
@@ -286,7 +289,7 @@ async fn serve_connection(stream: UnixStream) {
                 );
                 async {
                     tracing::info!("handling request");
-                    dispatch(&request)
+                    dispatch(&request, &mut negotiated)
                 }
                 .instrument(span)
                 .await
@@ -304,7 +307,11 @@ async fn serve_connection(stream: UnixStream) {
 }
 
 /// Maps one decoded request to its response.
-fn dispatch(request: &Request) -> Response {
+///
+/// Validation follows the contract order: method lookup, then the negotiation
+/// check, then params. Unknown methods stay `unknown_method` whether or not the
+/// connection has negotiated.
+fn dispatch(request: &Request, negotiated: &mut bool) -> Response {
     let Some(method) = Method::from_name(&request.method) else {
         return Response::error(
             Some(request.id),
@@ -313,33 +320,77 @@ fn dispatch(request: &Request) -> Response {
         );
     };
 
-    match method {
-        Method::ContractVersion => {
-            if !is_empty_object(&request.params) {
-                return Response::error(
-                    Some(request.id),
-                    ErrorCode::InvalidParams,
-                    "contract.version takes no parameters",
-                );
-            }
-            match serde_json::to_value(ContractVersion::current()) {
-                Ok(result) => Response::success(request.id, result),
-                Err(error) => Response::error(
-                    Some(request.id),
-                    ErrorCode::Internal,
-                    format!("failed to serialize contract version: {error}"),
-                ),
-            }
-        }
-        other => Response::error(
+    if method != Method::ContractVersion && !*negotiated {
+        return Response::error_with_data(
             Some(request.id),
-            ErrorCode::UnknownMethod,
-            format!("method is not available yet: {}", other.as_str()),
+            ErrorCode::VersionMismatch,
+            "contract.version must be negotiated first",
+            ContractVersion::current().mismatch_data(),
+        );
+    }
+
+    match method {
+        Method::ContractVersion => negotiate(request, negotiated),
+        other => not_implemented(request.id, other),
+    }
+}
+
+/// Handles the `contract.version` handshake, including a repeat on an already
+/// negotiated connection.
+fn negotiate(request: &Request, negotiated: &mut bool) -> Response {
+    let params: ContractVersionParams = match serde_json::from_value(request.params.clone()) {
+        Ok(params) => params,
+        Err(error) => {
+            return Response::error(
+                Some(request.id),
+                ErrorCode::InvalidParams,
+                format!("contract.version requires an integer client_protocol_major: {error}"),
+            );
+        }
+    };
+
+    let version = ContractVersion::current();
+    if !version.accepts_client_major(params.client_protocol_major) {
+        return Response::error_with_data(
+            Some(request.id),
+            ErrorCode::VersionMismatch,
+            format!(
+                "client protocol major {} is outside {}..={}",
+                params.client_protocol_major, version.min_client_major, version.protocol_major
+            ),
+            version.mismatch_data(),
+        );
+    }
+
+    *negotiated = true;
+    match serde_json::to_value(Outcome::ok(version)) {
+        Ok(result) => Response::success(request.id, result),
+        Err(error) => Response::error(
+            Some(request.id),
+            ErrorCode::Internal,
+            format!("failed to serialize contract version: {error}"),
         ),
     }
 }
 
-/// Returns whether `params` is a JSON object with no members.
-fn is_empty_object(params: &serde_json::Value) -> bool {
-    matches!(params, serde_json::Value::Object(map) if map.is_empty())
+/// Returns the result envelope for a known method whose Feature has not landed.
+fn not_implemented(id: u64, method: Method) -> Response {
+    let error = ToolError::new(
+        NOT_IMPLEMENTED,
+        format!(
+            "method {} is not implemented in this build",
+            method.as_str()
+        ),
+    );
+    match serde_json::to_value(Outcome::<Value>::error(error)) {
+        Ok(result) => Response::success(id, result),
+        Err(error) => Response::error(
+            Some(id),
+            ErrorCode::Internal,
+            format!(
+                "failed to serialize the not-implemented outcome for {}: {error}",
+                method.as_str()
+            ),
+        ),
+    }
 }

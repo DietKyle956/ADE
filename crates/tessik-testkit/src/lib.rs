@@ -20,8 +20,8 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
-use tessik_protocol::Client;
 use tessik_protocol::paths::{APP_DIR, DATA_DIR_ENV, SOCKET_ENV, SOCKET_FILE};
+use tessik_protocol::{Client, ProtocolError};
 use tokio::time::sleep;
 
 /// Name of the daemon binary this testkit spawns.
@@ -446,14 +446,18 @@ fn resolve_layout(
 }
 
 impl TestDaemon {
-    /// Spawns `tessikd` in a fresh temp directory and waits until it serves
-    /// `contract.version`.
+    /// Spawns `tessikd` in a fresh temp directory and waits until a client
+    /// completes the contract handshake against it.
     pub async fn spawn() -> Result<Self, TestkitError> {
         Self::spawn_with(TestDaemonConfig::default()).await
     }
 
-    /// Spawns `tessikd` with the given configuration and waits until it serves
-    /// `contract.version`.
+    /// Spawns `tessikd` with the given configuration and waits until a client
+    /// completes the contract handshake against it.
+    ///
+    /// Readiness is [`Client::connect`] succeeding: the typed client negotiates
+    /// `contract.version` before it hands back a connection, so a ready daemon
+    /// has accepted this client's protocol major.
     ///
     /// The daemon always runs in a fresh temp directory, and its environment is
     /// cleared so only the variables implied by [`TestDaemonConfig::paths`] plus
@@ -531,10 +535,12 @@ impl TestDaemon {
             }
 
             let probe = tokio::time::timeout(remaining, async {
-                let mut client = Client::connect(&socket).await?;
-                let result = client.contract_version().await;
+                // `connect` completes the contract handshake, so a returned
+                // client has already been accepted by the daemon.
+                let client = Client::connect(&socket).await?;
+                let version = client.version().clone();
                 let _ = client.close().await;
-                result
+                Ok::<_, ProtocolError>(version)
             })
             .await;
 
@@ -600,6 +606,10 @@ impl TestDaemon {
     }
 
     /// Opens a fresh typed client connected to the daemon.
+    ///
+    /// The client completes the contract handshake, so the returned connection
+    /// is already negotiated and [`Client::version`] reports the daemon's
+    /// version.
     pub async fn connect(&self) -> Result<Client, TestkitError> {
         Ok(Client::connect(&self.socket).await?)
     }

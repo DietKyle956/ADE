@@ -74,6 +74,38 @@ impl Response {
         }
     }
 
+    /// Builds an error response whose `data` carries the stable code plus
+    /// `data`.
+    ///
+    /// The stable code always wins over a `code` member supplied by `data`, so
+    /// a caller cannot accidentally mislabel an error.
+    pub fn error_with_data(
+        id: Option<u64>,
+        code: ErrorCode,
+        message: impl Into<String>,
+        data: Value,
+    ) -> Self {
+        let mut data = match data {
+            Value::Object(map) => map,
+            other => {
+                let mut map = serde_json::Map::new();
+                map.insert("detail".to_owned(), other);
+                map
+            }
+        };
+        data.insert("code".to_owned(), Value::String(code.as_str().to_owned()));
+        Self {
+            jsonrpc: JSONRPC_VERSION.to_owned(),
+            id,
+            result: None,
+            error: Some(ErrorObject {
+                code: code.wire_code(),
+                message: message.into(),
+                data: Value::Object(data),
+            }),
+        }
+    }
+
     pub fn parse_error(message: impl Into<String>) -> Self {
         Self::error(None, ErrorCode::ParseError, message)
     }
