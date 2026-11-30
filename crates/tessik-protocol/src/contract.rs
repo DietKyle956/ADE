@@ -1,6 +1,7 @@
 //! The contract version a client and daemon negotiate.
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::{CONTRACT_SEMVER, MIN_CLIENT_MAJOR, PROTOCOL_MAJOR};
 
@@ -25,6 +26,46 @@ impl ContractVersion {
             protocol_major: PROTOCOL_MAJOR,
             min_client_major: MIN_CLIENT_MAJOR,
             capabilities: Vec::new(),
+        }
+    }
+
+    /// Returns whether a client speaking `client_protocol_major` is accepted.
+    ///
+    /// Compatible means `min_client_major <= client_protocol_major <=
+    /// protocol_major`, so neither too-old nor too-new clients negotiate.
+    pub fn accepts_client_major(&self, client_protocol_major: u32) -> bool {
+        (self.min_client_major..=self.protocol_major).contains(&client_protocol_major)
+    }
+
+    /// The data a `version_mismatch` protocol error carries.
+    ///
+    /// The daemon's own version travels here so a refused client knows which
+    /// side to upgrade.
+    pub fn mismatch_data(&self) -> Value {
+        json!({
+            "semver": self.semver,
+            "protocol_major": self.protocol_major,
+            "min_client_major": self.min_client_major,
+        })
+    }
+}
+
+/// Parameters of the `contract.version` negotiation call.
+///
+/// The field is required: a client must name the protocol major it speaks, so
+/// a handshake with no version cannot be mistaken for a compatible one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContractVersionParams {
+    /// Protocol major version the client speaks.
+    pub client_protocol_major: u32,
+}
+
+impl ContractVersionParams {
+    /// Builds the params for a client speaking `client_protocol_major`.
+    pub fn new(client_protocol_major: u32) -> Self {
+        Self {
+            client_protocol_major,
         }
     }
 }

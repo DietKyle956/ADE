@@ -1,7 +1,8 @@
 //! Tessik command-line client (walking skeleton).
 //!
 //! This build ships two commands. [`CliCommand::Version`] reports the local
-//! client version and the daemon's contract version. [`CliCommand::Paths`]
+//! client version and the contract version negotiated during the handshake
+//! [`Client::connect`] completes. [`CliCommand::Paths`]
 //! prints the socket and data-directory paths the client resolved, which makes
 //! the precedence rules (flag, then environment, then XDG default) observable.
 //! [`run`] holds the behavior so `main` stays a thin process shim that maps
@@ -61,10 +62,11 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
     }
 }
 
-/// Connects to `socket`, reads `contract.version`, and prints both versions.
+/// Connects to `socket`, completing the contract handshake, and prints the
+/// client version together with the negotiated contract version.
 async fn version(socket: &Path) -> Result<(), CliError> {
-    let mut client = Client::connect(socket).await?;
-    let contract = client.contract_version().await?;
+    let client = Client::connect(socket).await?;
+    let contract = client.version().clone();
     client.close().await?;
 
     println!("tessik {}", env!("CARGO_PKG_VERSION"));
