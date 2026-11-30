@@ -59,7 +59,7 @@ async fn assert_daemon_survives(daemon: &TestDaemon) {
         .await
         .expect("a fresh connection should still work");
     assert_eq!(client.version().clone(), ContractVersion::current());
-    client.close().await.expect("client should close cleanly");
+    client.close().await;
 }
 
 #[tokio::test]
@@ -198,7 +198,7 @@ async fn oversized_frame_without_recoverable_id_closes_connection_logs_and_daemo
         .contract_version()
         .await
         .expect("daemon should survive one oversized frame");
-    client.close().await.expect("client should close cleanly");
+    client.close().await;
     daemon
         .shutdown()
         .await

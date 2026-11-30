@@ -5,8 +5,9 @@
 //! client's routing by request id, per-call deadlines, and close behaviour are
 //! observable on real sockets.
 
+mod common;
+
 use std::future::Future;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -17,14 +18,12 @@ use tessik_protocol::{
     read_frame, write_frame,
 };
 use tokio::io::BufReader;
-use tokio::net::UnixListener;
 use tokio::net::unix::OwnedReadHalf;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 /// A single-connection Unix socket peer that runs a scripted server future.
 struct Peer {
-    dir: PathBuf,
-    socket: PathBuf,
+    fixture: common::SocketFixture,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -57,16 +56,8 @@ impl Peer {
         F: FnOnce(PeerConn) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "tessik-multiplex-{}-{}",
-            std::process::id(),
-            NEXT_ID.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let socket = dir.join("daemon.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
+        let mut fixture = common::SocketFixture::bind("tessik-multiplex");
+        let listener = fixture.take_listener();
 
         let task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("peer should accept");
@@ -87,26 +78,17 @@ impl Peer {
             let _ = writer.await;
         });
 
-        Self { dir, socket, task }
+        Self { fixture, task }
     }
 
     async fn connect(&self) -> Result<Client, ProtocolError> {
-        Client::connect(&self.socket).await
+        Client::connect(self.fixture.socket_path()).await
     }
 
-    async fn finish(self) {
+    async fn finish(mut self) {
         self.task.await.expect("peer task should complete");
-        let _ = std::fs::remove_dir_all(&self.dir);
+        self.fixture.finish();
     }
-}
-
-fn daemon_version() -> Value {
-    json!({
-        "semver": "0.1.0",
-        "protocol_major": 1,
-        "min_client_major": 1,
-        "capabilities": [],
-    })
 }
 
 fn ok_response(id: u64, data: Value) -> Response {
@@ -117,7 +99,7 @@ fn ok_response(id: u64, data: Value) -> Response {
 async fn handshake(conn: &mut PeerConn) {
     let request = conn.next().await.expect("handshake request");
     assert_eq!(request.method, "contract.version");
-    conn.send(ok_response(request.id, daemon_version()));
+    conn.send(ok_response(request.id, common::daemon_version()));
 }
 
 #[tokio::test]
@@ -153,7 +135,7 @@ async fn concurrent_calls_are_matched_by_id_when_answered_in_reverse() {
         assert_eq!(outcome, Outcome::ok(json!({"echo": n})));
     }
 
-    client.close().await.expect("client should close");
+    client.close().await;
     peer.finish().await;
 }
 
@@ -198,21 +180,25 @@ async fn a_domain_error_envelope_does_not_disturb_other_calls() {
     }
     assert_eq!(three.expect("call 2"), Outcome::ok(json!({"echo": 2})));
 
-    client.close().await.expect("client should close");
+    client.close().await;
     peer.finish().await;
 }
 
 #[tokio::test]
 async fn a_per_call_deadline_times_out_and_the_late_response_is_dropped() {
-    let peer = Peer::spawn(|mut conn| async move {
+    let (release_late, late_gate) = oneshot::channel::<()>();
+    let (release_close, close_gate) = oneshot::channel::<()>();
+    let peer = Peer::spawn(move |mut conn| async move {
         handshake(&mut conn).await;
         let slow = conn.next().await.expect("slow request");
         let fast = conn.next().await.expect("fast request");
         conn.send(ok_response(fast.id, json!({"echo": 2})));
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _ = late_gate.await;
         conn.send(ok_response(slow.id, json!({"echo": 1})));
         let after = conn.next().await.expect("request after the late response");
         conn.send(ok_response(after.id, json!({"echo": 3})));
+        // Stay connected so the client observes the dropped response, not EOF.
+        let _ = close_gate.await;
     });
 
     let client = peer.connect().await.expect("handshake should succeed");
@@ -223,22 +209,30 @@ async fn a_per_call_deadline_times_out_and_the_late_response_is_dropped() {
         .expect_err("the slow call should hit its deadline");
     assert_eq!(error.code, ErrorCode::Timeout);
 
+    // The pending entry is gone: a later call on the same id space succeeds.
     let second: Outcome<Value> = client
         .request(Method::Gc, json!({"n": 2}))
         .await
         .expect("the next call should succeed");
     assert_eq!(second, Outcome::ok(json!({"echo": 2})));
 
-    // Let the peer deliver the late response; the client must drop it.
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    // Now let the peer deliver the late response; the client must drop it.
+    release_late.send(()).expect("peer should await the gate");
 
     let third: Outcome<Value> = client
         .request(Method::Gc, json!({"n": 3}))
         .await
         .expect("a late response must not disturb later calls");
     assert_eq!(third, Outcome::ok(json!({"echo": 3})));
+    assert!(
+        !client.is_closed(),
+        "a late response must not close the client"
+    );
 
-    client.close().await.expect("client should close");
+    release_close
+        .send(())
+        .expect("peer should await the close gate");
+    client.close().await;
     peer.finish().await;
 }
 
@@ -290,7 +284,7 @@ async fn a_dropped_connection_fails_in_flight_calls_and_closes_the_client() {
         "a closed client must not write another frame"
     );
 
-    client.close().await.expect("close should be idempotent");
+    client.close().await;
     peer.finish().await;
 }
 
@@ -318,7 +312,7 @@ async fn clones_share_the_connection_and_complete_concurrently() {
     assert_eq!(one.expect("first call"), Outcome::ok(json!({"echo": 5})));
     assert_eq!(two.expect("second call"), Outcome::ok(json!({"echo": 6})));
 
-    client.close().await.expect("client should close");
+    client.close().await;
     peer.finish().await;
 }
 
@@ -354,6 +348,6 @@ async fn an_oversized_outbound_frame_is_rejected_locally() {
         "the peer must never see the oversized frame"
     );
 
-    client.close().await.expect("client should close");
+    client.close().await;
     peer.finish().await;
 }

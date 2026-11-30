@@ -834,7 +834,7 @@ async fn wait_until_ready(
             // client has already been accepted by the daemon.
             let client = Client::connect(socket).await?;
             let version = client.version().clone();
-            let _ = client.close().await;
+            client.close().await;
             Ok::<_, ProtocolError>(version)
         })
         .await;

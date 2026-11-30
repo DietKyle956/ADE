@@ -32,7 +32,7 @@ async fn daemon_serves_contract_version_over_unix_socket() {
 
     assert_literal_contract_version(client.version());
 
-    client.close().await.expect("client should close cleanly");
+    client.close().await;
     daemon
         .shutdown()
         .await
@@ -48,7 +48,7 @@ async fn walking_skeleton_process_flow() {
 
     let client = daemon.connect().await.expect("typed client should connect");
     assert_literal_contract_version(client.version());
-    client.close().await.expect("client should close cleanly");
+    client.close().await;
 
     let output = daemon
         .cli()
@@ -92,7 +92,7 @@ async fn daemon_shuts_down_cleanly_on_sigterm_and_removes_socket() {
 
     let client = daemon.connect().await.expect("typed client should connect");
     assert_literal_contract_version(client.version());
-    client.close().await.expect("client should close cleanly");
+    client.close().await;
 
     daemon
         .shutdown()

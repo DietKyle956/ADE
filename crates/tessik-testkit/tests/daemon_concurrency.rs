@@ -7,12 +7,15 @@
 
 use std::time::Duration;
 
-use serde_json::json;
-use tessik_protocol::{ContractVersion, Method, Request, Response, read_frame, write_frame};
+use serde_json::{Value, json};
+use tessik_protocol::{
+    ContractVersion, Method, NOT_IMPLEMENTED, Outcome, Request, Response, read_frame, write_frame,
+};
 use tessik_testkit::TestDaemon;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 /// How long a test waits for a response before treating the daemon as stuck.
@@ -100,6 +103,25 @@ fn tool_requests(ids: std::ops::RangeInclusive<u64>) -> Vec<Request> {
         .collect()
 }
 
+/// Reads one response for every id in `ids`, returning them in `ids` order.
+async fn recv_ids(conn: &mut RawConn, ids: &[u64]) -> Vec<Response> {
+    let mut found: Vec<Option<Response>> = ids.iter().map(|_| None).collect();
+    for _ in ids {
+        let response = conn.recv().await;
+        let id = response.id.expect("every response echoes an id");
+        let slot = ids
+            .iter()
+            .position(|expected| *expected == id)
+            .unwrap_or_else(|| panic!("unexpected response id {id}"));
+        assert!(found[slot].is_none(), "id {id} was answered twice");
+        found[slot] = Some(response);
+    }
+    found
+        .into_iter()
+        .map(|response| response.expect("every id is answered"))
+        .collect()
+}
+
 #[tokio::test]
 async fn pipelined_requests_each_get_exactly_one_response() {
     let daemon = TestDaemon::spawn()
@@ -142,7 +164,7 @@ async fn pipelined_requests_each_get_exactly_one_response() {
         .await
         .expect("a fresh connection should still work");
     assert_eq!(client.version(), &ContractVersion::current());
-    client.close().await.expect("client should close cleanly");
+    client.close().await;
 }
 
 #[tokio::test]
@@ -272,4 +294,160 @@ async fn a_dropped_connection_does_not_disturb_another() {
     }
     received.sort_unstable();
     assert_eq!(received, (20..=24).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn pipelined_handshake_order_is_deterministic() {
+    let daemon = TestDaemon::spawn()
+        .await
+        .expect("daemon should become ready");
+
+    // A frame read before the handshake keeps the state it was read in, even
+    // though its response may be written after the handshake's.
+    let mut before = RawConn::connect(&daemon).await;
+    before
+        .send_bytes(&encode_frames(&[
+            Request::new(2, Method::SessionGet, json!({})),
+            Request::new(
+                3,
+                Method::ContractVersion,
+                json!({ "client_protocol_major": 1 }),
+            ),
+        ]))
+        .await;
+
+    let responses: Vec<Response> = recv_ids(&mut before, &[2, 3]).await;
+    let [session_get, handshake]: [Response; 2] =
+        responses.try_into().expect("two responses should arrive");
+
+    assert!(
+        session_get.result.is_none(),
+        "a protocol error carries no result: {session_get:?}"
+    );
+    let error = session_get
+        .error
+        .expect("session.get before the handshake is a protocol error");
+    assert_eq!(
+        error.code, -32002,
+        "the refusal uses the version_mismatch wire code"
+    );
+    assert_eq!(
+        error.data.get("code").and_then(Value::as_str),
+        Some("version_mismatch"),
+    );
+
+    assert!(
+        handshake.error.is_none(),
+        "the handshake frame itself should succeed: {handshake:?}"
+    );
+    let envelope = handshake.result.expect("the handshake returns a result");
+    assert_eq!(
+        envelope.get("status").and_then(Value::as_str),
+        Some("ok"),
+        "the handshake result is an ok envelope",
+    );
+
+    // The mirrored order: the handshake is read first, so the later frame sees
+    // a negotiated connection and reaches method handling.
+    let mut after = RawConn::connect(&daemon).await;
+    after
+        .send_bytes(&encode_frames(&[
+            Request::new(
+                1,
+                Method::ContractVersion,
+                json!({ "client_protocol_major": 1 }),
+            ),
+            Request::new(2, Method::SessionGet, json!({})),
+        ]))
+        .await;
+
+    let responses: Vec<Response> = recv_ids(&mut after, &[1, 2]).await;
+    let [handshake, session_get]: [Response; 2] =
+        responses.try_into().expect("two responses should arrive");
+
+    assert!(
+        handshake.error.is_none(),
+        "the handshake frame should succeed: {handshake:?}"
+    );
+    let envelope = handshake.result.expect("the handshake returns a result");
+    assert_eq!(
+        envelope.get("status").and_then(Value::as_str),
+        Some("ok"),
+        "the handshake result is an ok envelope",
+    );
+
+    assert!(
+        session_get.error.is_none(),
+        "a negotiated known method answers with a result envelope: {session_get:?}"
+    );
+    let envelope = session_get
+        .result
+        .expect("a negotiated known method returns a result");
+    assert_eq!(
+        envelope.get("status").and_then(Value::as_str),
+        Some("error"),
+        "an unimplemented method reports a domain error envelope",
+    );
+    assert_eq!(
+        envelope
+            .get("error")
+            .and_then(|error| error.get("code"))
+            .and_then(Value::as_str),
+        Some(NOT_IMPLEMENTED),
+    );
+}
+
+#[tokio::test]
+async fn two_typed_clients_interleave_calls_on_one_daemon() {
+    let daemon = TestDaemon::spawn()
+        .await
+        .expect("daemon should become ready");
+
+    let first = daemon.connect().await.expect("first client should connect");
+    let second = daemon
+        .connect()
+        .await
+        .expect("second client should connect");
+
+    let mut calls = JoinSet::new();
+    for (label, client) in [("first", first.clone()), ("second", second.clone())] {
+        for index in 0..16u64 {
+            let client = client.clone();
+            calls.spawn(async move {
+                let params = json!({ "session_id": format!("{label}-{index}") });
+                let outcome: Outcome<Value> = client
+                    .request(Method::Gc, params)
+                    .await
+                    .expect("a known method answers with a domain outcome");
+                (label, index, outcome)
+            });
+        }
+    }
+
+    let mut answered = 0;
+    while let Some(joined) = calls.join_next().await {
+        let (label, index, outcome) = joined.expect("call task should not panic");
+        match outcome {
+            Outcome::Error { error } => assert_eq!(
+                error.code, NOT_IMPLEMENTED,
+                "{label} call {index} should report an unimplemented method"
+            ),
+            other => panic!("{label} call {index} should be a domain error: {other:?}"),
+        }
+        answered += 1;
+    }
+    assert_eq!(answered, 32, "both clients should get every call answered");
+
+    for (label, client) in [("first", &first), ("second", &second)] {
+        assert!(!client.is_closed(), "{label} client should stay open");
+    }
+    assert_eq!(
+        first.version(),
+        second.version(),
+        "both clients should negotiate the same contract version",
+    );
+    assert_eq!(first.version(), &ContractVersion::current());
+
+    first.close().await;
+    second.close().await;
 }

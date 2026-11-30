@@ -169,7 +169,7 @@ impl AutoDaemon {
                 // client has already been accepted by the daemon.
                 let client = Client::connect(layout.socket_path()).await?;
                 let version = client.version().clone();
-                let _ = client.close().await;
+                client.close().await;
                 Ok::<_, tessik_protocol::ProtocolError>(version)
             })
             .await;

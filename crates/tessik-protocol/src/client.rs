@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
@@ -36,8 +36,9 @@ use crate::wire::{Request, Response};
 /// Default deadline for a request, covering enqueue plus the response wait.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Most requests the writer task may hold in its queue at once.
-const IN_FLIGHT_CAP: usize = 128;
+/// Most frames the writer task may hold queued at once. This bounds the
+/// writer's queue, not the number of requests in flight.
+const WRITER_QUEUE_CAP: usize = 128;
 
 /// State shared by every clone of a [`Client`].
 struct Shared {
@@ -50,8 +51,6 @@ struct Shared {
     /// Frames queued for the writer task; serializing here is the only write
     /// path, so concurrent callers never interleave bytes.
     writer: mpsc::Sender<Vec<u8>>,
-    /// The negotiated contract version, filled in by `connect`.
-    version: OnceLock<ContractVersion>,
     reader_task: Mutex<Option<JoinHandle<()>>>,
     writer_task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -78,6 +77,9 @@ impl Shared {
     }
 
     /// Routes a decoded response to the call waiting on its id.
+    ///
+    /// Routing is strictly by id, so a response with a null id cannot be
+    /// routed; it is dropped here.
     fn deliver(&self, response: Response) {
         match response.id {
             Some(id) => match self.pending().remove(&id) {
@@ -86,7 +88,7 @@ impl Shared {
                 }
                 None => trace!(request_id = id, "dropping response with no pending call"),
             },
-            None => trace!("dropping response without an id"),
+            None => trace!("dropping response with a null id; routing is strictly by id"),
         }
     }
 
@@ -113,6 +115,96 @@ impl Shared {
             task.abort();
         }
     }
+
+    /// Fails every pending call, aborts both tasks, and waits for them to stop.
+    ///
+    /// `JoinError` is ignored: an aborted task is the expected outcome.
+    async fn shutdown(&self) {
+        self.fail_all();
+        let reader = self.take_reader();
+        let writer = self.take_writer();
+        if let Some(task) = &reader {
+            task.abort();
+        }
+        if let Some(task) = &writer {
+            task.abort();
+        }
+        if let Some(task) = reader {
+            let _ = task.await;
+        }
+        if let Some(task) = writer {
+            let _ = task.await;
+        }
+    }
+
+    /// Sends one request frame and waits for its response.
+    ///
+    /// The deadline covers enqueueing the frame plus the response wait.
+    async fn send<T>(
+        &self,
+        timeout: Duration,
+        method: Method,
+        params: Value,
+    ) -> Result<Outcome<T>, ProtocolError>
+    where
+        T: DeserializeOwned,
+    {
+        // A closed client must fail before any work, including serialization
+        // and the frame-size check, so an oversized request still reports
+        // `daemon_unavailable` rather than `frame_too_large`.
+        if self.is_closed() {
+            return Err(connection_closed());
+        }
+
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let request = Request::new(id, method, params);
+        let mut frame = serde_json::to_vec(&request).map_err(|error| {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                format!("failed to encode request: {error}"),
+            )
+        })?;
+        frame.push(b'\n');
+        if frame.len() > MAX_FRAME_SIZE {
+            return Err(ProtocolError::new(
+                ErrorCode::FrameTooLarge,
+                "request frame exceeds the 1 MiB limit",
+            ));
+        }
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        let (waiter, response) = oneshot::channel();
+        {
+            let mut pending = self.pending();
+            // Re-check under the map lock so a close that flipped the flag and
+            // drained concurrently cannot leave this call waiting forever.
+            if self.is_closed() {
+                return Err(connection_closed());
+            }
+            pending.insert(id, waiter);
+        }
+
+        match tokio::time::timeout_at(deadline, self.writer.send(frame)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                self.pending().remove(&id);
+                return Err(connection_closed());
+            }
+            Err(_) => {
+                self.pending().remove(&id);
+                return Err(deadline_expired());
+            }
+        }
+
+        match tokio::time::timeout_at(deadline, response).await {
+            Ok(Ok(response)) => decode(response),
+            Ok(Err(_)) => Err(connection_closed()),
+            Err(_) => {
+                self.pending().remove(&id);
+                Err(deadline_expired())
+            }
+        }
+    }
 }
 
 impl Drop for Shared {
@@ -131,6 +223,8 @@ impl Drop for Shared {
 pub struct Client {
     shared: Arc<Shared>,
     timeout: Duration,
+    /// The contract version negotiated by `connect`; clones copy it.
+    version: ContractVersion,
 }
 
 impl fmt::Debug for Client {
@@ -162,13 +256,12 @@ impl Client {
         })?;
 
         let (read_half, write_half) = stream.into_split();
-        let (writer, frames) = mpsc::channel(IN_FLIGHT_CAP);
+        let (writer, frames) = mpsc::channel(WRITER_QUEUE_CAP);
         let shared = Arc::new(Shared {
             next_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
             writer,
-            version: OnceLock::new(),
             reader_task: Mutex::new(None),
             writer_task: Mutex::new(None),
         });
@@ -187,17 +280,23 @@ impl Client {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(writer);
 
-        let client = Self {
-            shared,
-            timeout: DEFAULT_TIMEOUT,
-        };
-
-        let version = client.contract_version().await?;
+        let outcome: Outcome<ContractVersion> = shared
+            .send(
+                DEFAULT_TIMEOUT,
+                Method::ContractVersion,
+                handshake_params()?,
+            )
+            .await?;
+        let version = outcome.into_data().map_err(tool_error)?;
         if !version.accepts_client_major(PROTOCOL_MAJOR) {
             return Err(version_mismatch(&version));
         }
-        let _ = client.shared.version.set(version);
-        Ok(client)
+
+        Ok(Self {
+            shared,
+            timeout: DEFAULT_TIMEOUT,
+            version,
+        })
     }
 
     /// Overrides this client's default request deadline.
@@ -208,7 +307,7 @@ impl Client {
 
     /// The contract version negotiated when this client connected.
     pub fn version(&self) -> &ContractVersion {
-        self.shared.version.get_or_init(ContractVersion::current)
+        &self.version
     }
 
     /// Whether the connection is gone; every later call then fails fast.
@@ -229,7 +328,7 @@ impl Client {
     where
         T: DeserializeOwned,
     {
-        self.send(method, params, self.timeout).await
+        self.shared.send(self.timeout, method, params).await
     }
 
     /// Sends one request and decodes its result envelope within `timeout`.
@@ -244,107 +343,7 @@ impl Client {
     where
         T: DeserializeOwned,
     {
-        self.send(method, params, timeout).await
-    }
-
-    async fn send<T>(
-        &self,
-        method: Method,
-        params: Value,
-        timeout: Duration,
-    ) -> Result<Outcome<T>, ProtocolError>
-    where
-        T: DeserializeOwned,
-    {
-        let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
-        let request = Request::new(id, method, params);
-        let mut frame = serde_json::to_vec(&request).map_err(|error| {
-            ProtocolError::new(
-                ErrorCode::Internal,
-                format!("failed to encode request: {error}"),
-            )
-        })?;
-        frame.push(b'\n');
-        if frame.len() > MAX_FRAME_SIZE {
-            return Err(ProtocolError::new(
-                ErrorCode::FrameTooLarge,
-                "request frame exceeds the 1 MiB limit",
-            ));
-        }
-        if self.shared.is_closed() {
-            return Err(connection_closed());
-        }
-
-        let deadline = tokio::time::Instant::now() + timeout;
-        let (waiter, response) = oneshot::channel();
-        {
-            let mut pending = self.shared.pending();
-            // Re-check under the map lock so a close that flipped the flag and
-            // drained concurrently cannot leave this call waiting forever.
-            if self.shared.is_closed() {
-                return Err(connection_closed());
-            }
-            pending.insert(id, waiter);
-        }
-
-        match tokio::time::timeout_at(deadline, self.shared.writer.send(frame)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => {
-                self.shared.pending().remove(&id);
-                return Err(connection_closed());
-            }
-            Err(_) => {
-                self.shared.pending().remove(&id);
-                return Err(deadline_expired());
-            }
-        }
-
-        match tokio::time::timeout_at(deadline, response).await {
-            Ok(Ok(response)) => self.decode(id, response),
-            Ok(Err(_)) => Err(connection_closed()),
-            Err(_) => {
-                self.shared.pending().remove(&id);
-                Err(deadline_expired())
-            }
-        }
-    }
-
-    fn decode<T>(&self, id: u64, response: Response) -> Result<Outcome<T>, ProtocolError>
-    where
-        T: DeserializeOwned,
-    {
-        if let Some(error) = response.error {
-            // A null id is the one response that cannot be routed by id, so an
-            // error carrying it belongs to whichever call received it. A
-            // mismatched non-null id never silently resolves another caller.
-            if response.id.is_some() && response.id != Some(id) {
-                return Err(id_mismatch(id, response.id));
-            }
-            let code = error
-                .data
-                .get("code")
-                .and_then(Value::as_str)
-                .and_then(|name| name.parse::<ErrorCode>().ok())
-                .or_else(|| ErrorCode::from_wire_code(error.code))
-                .unwrap_or(ErrorCode::Internal);
-            return Err(ProtocolError {
-                code,
-                message: error.message,
-                data: Some(error.data),
-            });
-        }
-
-        if response.id != Some(id) {
-            return Err(id_mismatch(id, response.id));
-        }
-
-        let result = response.result.unwrap_or(Value::Null);
-        serde_json::from_value(result).map_err(|error| {
-            ProtocolError::new(
-                ErrorCode::Internal,
-                format!("unexpected result shape: {error}"),
-            )
-        })
+        self.shared.send(timeout, method, params).await
     }
 
     /// Repeats the handshake and returns the daemon's contract version.
@@ -361,13 +360,45 @@ impl Client {
 
     /// Marks the client closed, fails pending calls, and stops the tasks.
     ///
-    /// Teardown is initiated before this returns; other clones observe the
-    /// closed state. Calling it again on another clone is harmless.
-    pub async fn close(self) -> Result<(), ProtocolError> {
-        self.shared.fail_all();
-        self.shared.abort_tasks();
-        Ok(())
+    /// Teardown is complete when this returns: both background tasks are
+    /// aborted and joined. Other clones observe the closed state; closing
+    /// again through a clone is harmless.
+    pub async fn close(self) {
+        self.shared.shutdown().await;
     }
+}
+
+/// Decodes a response routed to a pending call into its result envelope.
+///
+/// Routing is strictly by id, so the response reaching this point is the one
+/// the caller asked for; a null id is dropped by [`Shared::deliver`] and never
+/// arrives here.
+fn decode<T>(response: Response) -> Result<Outcome<T>, ProtocolError>
+where
+    T: DeserializeOwned,
+{
+    if let Some(error) = response.error {
+        let code = error
+            .data
+            .get("code")
+            .and_then(Value::as_str)
+            .and_then(|name| name.parse::<ErrorCode>().ok())
+            .or_else(|| ErrorCode::from_wire_code(error.code))
+            .unwrap_or(ErrorCode::Internal);
+        return Err(ProtocolError {
+            code,
+            message: error.message,
+            data: Some(error.data),
+        });
+    }
+
+    let result = response.result.unwrap_or(Value::Null);
+    serde_json::from_value(result).map_err(|error| {
+        ProtocolError::new(
+            ErrorCode::Internal,
+            format!("unexpected result shape: {error}"),
+        )
+    })
 }
 
 /// Reads responses forever and routes each one to its waiting call.
@@ -463,11 +494,4 @@ fn connection_closed() -> ProtocolError {
 
 fn deadline_expired() -> ProtocolError {
     ProtocolError::new(ErrorCode::Timeout, "the request deadline expired")
-}
-
-fn id_mismatch(expected: u64, actual: Option<u64>) -> ProtocolError {
-    ProtocolError::new(
-        ErrorCode::Internal,
-        format!("response id mismatch: expected {expected}, got {actual:?}"),
-    )
 }

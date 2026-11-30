@@ -87,7 +87,7 @@ async fn typed_client_maps_frame_too_large_and_daemon_accepts_fresh_connection()
         .contract_version()
         .await
         .expect("fresh connection should serve contract.version");
-    fresh.close().await.expect("fresh client should close");
+    fresh.close().await;
 
     daemon
         .shutdown()

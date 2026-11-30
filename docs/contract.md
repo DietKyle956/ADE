@@ -17,9 +17,10 @@ The daemon recognizes sixteen method names. In this build every one except
   flight per connection. Responses are written through one serialized writer
   per connection and may therefore arrive out of order; correlate each
   response with its request by `id`.
-- When 128 requests are already in flight, the daemon stops reading the next
-  frame until a slot frees. This backpressure bounds the queued work; the
-  daemon never buffers unbounded work for a connection.
+- After reading a frame the daemon waits for one of the 128 in-flight slots
+  before dispatching it. While all 128 are in flight it stops reading further
+  frames, so at most one frame is read ahead. This backpressure bounds the
+  queued work; the daemon never buffers unbounded work for a connection.
 - The `contract.version` handshake is processed before any later frame on the
   same connection: no later request is dispatched until the handshake response
   has been produced.
@@ -226,7 +227,7 @@ is_closed(&self) -> bool
 request<T: DeserializeOwned>(&self, Method, Value) -> Result<Outcome<T>, ProtocolError>
 request_within<T: DeserializeOwned>(&self, Method, Value, Duration) -> Result<Outcome<T>, ProtocolError>
 contract_version(&self) -> Result<ContractVersion, ProtocolError>
-close(self) -> Result<(), ProtocolError>
+close(self)
 ```
 
 - `connect` opens the socket, sends the `contract.version` handshake with its
@@ -248,8 +249,10 @@ close(self) -> Result<(), ProtocolError>
 - If the read side fails or reaches EOF, every pending call fails with
   `daemon_unavailable` (`-32005`), the client is marked closed, and later calls
   fail immediately with `daemon_unavailable` without writing anything.
-- `close` shuts the connection down; other clones observe a closed client, and
-  their outstanding and later calls fail as above.
+- `close` shuts the connection down and cannot fail. Teardown is awaited
+  before it returns: both background tasks are stopped and joined. Other
+  clones observe a closed client, and their outstanding and later calls fail
+  as above.
 - `is_closed` reports whether the client is closed. `version` returns the
   version cached by `connect`. `contract_version` performs the handshake again
   on the live connection and returns the negotiated version.

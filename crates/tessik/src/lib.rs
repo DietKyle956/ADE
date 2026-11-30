@@ -67,7 +67,7 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
 async fn version(socket: &Path) -> Result<(), CliError> {
     let client = Client::connect(socket).await?;
     let contract = client.version().clone();
-    client.close().await?;
+    client.close().await;
 
     println!("tessik {}", env!("CARGO_PKG_VERSION"));
     println!(

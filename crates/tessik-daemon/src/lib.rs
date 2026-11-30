@@ -317,14 +317,21 @@ async fn serve_connection(stream: UnixStream) {
             method = %request.method,
         );
 
-        match Method::from_name(&request.method) {
-            // The handshake and unknown methods produce their response
-            // immediately; handling them here keeps the handshake ordered
-            // ahead of every later response on this connection.
+        let method = Method::from_name(&request.method);
+
+        match method {
+            // The handshake writes the connection state and unknown methods
+            // ignore it, so both are answered inline on the reader task. Doing
+            // the handshake here, before the next frame is even read, makes a
+            // pipelined handshake deterministic: every later frame on this
+            // connection is handled after the flag was set.
             Some(Method::ContractVersion) | None => {
                 let response = async {
                     tracing::info!("handling request");
-                    dispatch(&request, &negotiated)
+                    match method {
+                        Some(Method::ContractVersion) => negotiate(&request, &negotiated),
+                        _ => dispatch(&request, false),
+                    }
                 }
                 .instrument(span)
                 .await;
@@ -333,15 +340,18 @@ async fn serve_connection(stream: UnixStream) {
                 }
             }
             Some(_) => {
+                // Snapshot the negotiation state where the frame was read, not
+                // where its task happens to run: a later handshake frame must
+                // not retroactively negotiate a frame that arrived before it.
+                let snapshot = negotiated.load(Ordering::Acquire);
                 let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
                     break;
                 };
                 let responses = responses.clone();
-                let negotiated = Arc::clone(&negotiated);
                 tokio::spawn(
                     async move {
                         tracing::info!("handling request");
-                        let response = dispatch(&request, &negotiated);
+                        let response = dispatch(&request, snapshot);
                         let _ = responses.send(response).await;
                         drop(permit);
                     }
@@ -371,12 +381,14 @@ async fn write_responses(mut write_half: OwnedWriteHalf, mut queued: mpsc::Recei
     let _ = write_half.shutdown().await;
 }
 
-/// Maps one decoded request to its response.
+/// Maps one decoded request to its response for the given negotiation state.
 ///
 /// Validation follows the contract order: method lookup, then the negotiation
 /// check, then params. Unknown methods stay `unknown_method` whether or not the
-/// connection has negotiated.
-fn dispatch(request: &Request, negotiated: &AtomicBool) -> Response {
+/// connection has negotiated. The handshake envelope is produced here too so
+/// every decoded request has exactly one mapping site; the state transition
+/// itself belongs to [`negotiate`].
+fn dispatch(request: &Request, negotiated: bool) -> Response {
     let Some(method) = Method::from_name(&request.method) else {
         return Response::error(
             Some(request.id),
@@ -385,7 +397,7 @@ fn dispatch(request: &Request, negotiated: &AtomicBool) -> Response {
         );
     };
 
-    if method != Method::ContractVersion && !negotiated.load(Ordering::Acquire) {
+    if method != Method::ContractVersion && !negotiated {
         return Response::error_with_data(
             Some(request.id),
             ErrorCode::VersionMismatch,
@@ -395,14 +407,25 @@ fn dispatch(request: &Request, negotiated: &AtomicBool) -> Response {
     }
 
     match method {
-        Method::ContractVersion => negotiate(request, negotiated),
+        Method::ContractVersion => handshake_response(request),
         other => not_implemented(request.id, other),
     }
 }
 
 /// Handles the `contract.version` handshake, including a repeat on an already
-/// negotiated connection.
+/// negotiated connection, and is the only writer of the negotiation flag.
 fn negotiate(request: &Request, negotiated: &AtomicBool) -> Response {
+    let response = dispatch(request, negotiated.load(Ordering::Acquire));
+    // Only an accepted handshake unlocks the connection; a refused or
+    // malformed one leaves the state untouched.
+    if response.error.is_none() {
+        negotiated.store(true, Ordering::Release);
+    }
+    response
+}
+
+/// Builds the handshake envelope without touching connection state.
+fn handshake_response(request: &Request) -> Response {
     let params: ContractVersionParams = match serde_json::from_value(request.params.clone()) {
         Ok(params) => params,
         Err(error) => {
@@ -427,7 +450,6 @@ fn negotiate(request: &Request, negotiated: &AtomicBool) -> Response {
         );
     }
 
-    negotiated.store(true, Ordering::Release);
     match serde_json::to_value(Outcome::ok(version)) {
         Ok(result) => Response::success(request.id, result),
         Err(error) => Response::error(

@@ -5,8 +5,7 @@
 //! scripted peer speaking the public wire types on a real Unix socket; no
 //! daemon binary or daemon internals are involved.
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+mod common;
 
 use serde_json::{Value, json};
 use tessik_protocol::{
@@ -14,7 +13,6 @@ use tessik_protocol::{
     ProtocolError, Request, Response, ToolError, read_frame, write_frame,
 };
 use tokio::io::BufReader;
-use tokio::net::UnixListener;
 
 // ---------------------------------------------------------------------------
 // Envelope serialization and decoding.
@@ -205,8 +203,7 @@ fn handshake_params_serialize_the_client_major() {
 /// A single-connection Unix socket peer that answers each frame with a
 /// scripted response produced by the handler.
 struct FakePeer {
-    dir: PathBuf,
-    socket: PathBuf,
+    fixture: common::SocketFixture,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -215,16 +212,8 @@ impl FakePeer {
     where
         F: Fn(Request) -> Response + Send + 'static,
     {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "tessik-contract-{}-{}",
-            std::process::id(),
-            NEXT_ID.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let socket = dir.join("daemon.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
+        let mut fixture = common::SocketFixture::bind("tessik-contract");
+        let listener = fixture.take_listener();
 
         let task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("peer should accept");
@@ -239,26 +228,17 @@ impl FakePeer {
             }
         });
 
-        Self { dir, socket, task }
+        Self { fixture, task }
     }
 
     async fn connect(&self) -> Result<Client, ProtocolError> {
-        Client::connect(&self.socket).await
+        Client::connect(self.fixture.socket_path()).await
     }
 
-    async fn finish(self) {
+    async fn finish(mut self) {
         self.task.await.expect("peer task should complete");
-        let _ = std::fs::remove_dir_all(&self.dir);
+        self.fixture.finish();
     }
-}
-
-fn daemon_version() -> Value {
-    json!({
-        "semver": "0.1.0",
-        "protocol_major": 1,
-        "min_client_major": 1,
-        "capabilities": [],
-    })
 }
 
 #[tokio::test]
@@ -290,7 +270,7 @@ async fn connect_negotiates_the_contract_version_first_and_caches_it() {
         }
     );
 
-    client.close().await.expect("client should close");
+    client.close().await;
     peer.finish().await;
 }
 
@@ -299,7 +279,7 @@ async fn connect_accepts_a_degraded_version_envelope() {
     let peer = FakePeer::spawn(|request| {
         Response::success(
             request.id,
-            json!({"status": "degraded", "data": daemon_version()}),
+            json!({"status": "degraded", "data": common::daemon_version()}),
         )
     });
 
@@ -312,7 +292,7 @@ async fn connect_accepts_a_degraded_version_envelope() {
     assert_eq!(client.version().protocol_major, 1);
     assert_eq!(client.version().min_client_major, 1);
 
-    client.close().await.expect("client should close");
+    client.close().await;
     peer.finish().await;
 }
 
@@ -390,7 +370,7 @@ async fn request_decodes_an_error_envelope_without_a_protocol_error() {
     let peer = FakePeer::spawn(|request| match request.method.as_str() {
         "contract.version" => Response::success(
             request.id,
-            json!({"status": "ok", "data": daemon_version()}),
+            json!({"status": "ok", "data": common::daemon_version()}),
         ),
         "gc" => Response::success(
             request.id,
@@ -418,7 +398,7 @@ async fn request_decodes_an_error_envelope_without_a_protocol_error() {
     );
     assert!(outcome.is_error());
 
-    client.close().await.expect("client should close");
+    client.close().await;
     peer.finish().await;
 }
 
@@ -427,7 +407,7 @@ async fn contract_version_turns_an_error_envelope_into_a_version_mismatch() {
     let peer = FakePeer::spawn(|request| match request.id {
         1 => Response::success(
             request.id,
-            json!({"status": "ok", "data": daemon_version()}),
+            json!({"status": "ok", "data": common::daemon_version()}),
         ),
         _ => Response::success(
             request.id,
@@ -453,7 +433,7 @@ async fn contract_version_turns_an_error_envelope_into_a_version_mismatch() {
     assert_eq!(error.message, "not_implemented: probe unavailable");
     assert_eq!(error.data, Some(json!({"retry": false})));
 
-    client.close().await.expect("client should close");
+    client.close().await;
     peer.finish().await;
 }
 
@@ -489,6 +469,6 @@ async fn contract_version_probes_with_the_client_major_and_keeps_the_cached_vers
     assert_eq!(probed.semver, "1.0.1");
     assert_eq!(client.version().semver, "1.0.0");
 
-    client.close().await.expect("client should close");
+    client.close().await;
     peer.finish().await;
 }
