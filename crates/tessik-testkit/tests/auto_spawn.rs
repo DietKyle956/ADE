@@ -85,10 +85,7 @@ async fn auto_spawn_creates_owner_only_dirs_and_completes_handshake() {
         "0.1.0",
         "daemon pid {pid} negotiated an unexpected contract semver"
     );
-    client
-        .close()
-        .await
-        .expect("client should close cleanly against the detached daemon");
+    client.close().await;
 
     let stderr = daemon.stderr().await;
     let status = daemon
@@ -169,14 +166,8 @@ async fn auto_spawn_uses_fresh_paths_per_instance() {
         "0.1.0",
         "second daemon pid {second_pid} negotiated an unexpected contract semver"
     );
-    first_client
-        .close()
-        .await
-        .expect("first client should close cleanly");
-    second_client
-        .close()
-        .await
-        .expect("second client should close cleanly");
+    first_client.close().await;
+    second_client.close().await;
 
     let first_stderr = first.stderr().await;
     let second_stderr = second.stderr().await;

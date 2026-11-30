@@ -105,7 +105,7 @@ async fn explicit_layout_spawns_at_caller_paths_and_keeps_root_after_shutdown() 
     let root_path = root.path().to_path_buf();
 
     let client = handshake(&socket).await;
-    client.close().await.expect("client should close cleanly");
+    client.close().await;
 
     daemon
         .shutdown()
@@ -203,10 +203,7 @@ async fn explicit_layout_paths_are_reusable_after_clean_shutdown() {
         .await
         .expect("first daemon should become ready at the explicit layout");
     let client = handshake(daemon.socket_path()).await;
-    client
-        .close()
-        .await
-        .expect("first client should close cleanly");
+    client.close().await;
     daemon
         .shutdown()
         .await
@@ -227,10 +224,7 @@ async fn explicit_layout_paths_are_reusable_after_clean_shutdown() {
     );
 
     let client = handshake(daemon.socket_path()).await;
-    client
-        .close()
-        .await
-        .expect("second client should close cleanly");
+    client.close().await;
     daemon
         .shutdown()
         .await
