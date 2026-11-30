@@ -1,0 +1,29 @@
+//! The Tessik contract: wire types, methods, tools, framing, and a blocking
+//! request client. Every surface depends on this crate.
+
+pub mod client;
+pub mod clock;
+pub mod contract;
+pub mod error;
+pub mod frame;
+pub mod method;
+pub mod session;
+pub mod tools;
+pub mod wire;
+
+pub use client::Client;
+pub use clock::{Clock, SystemClock};
+pub use contract::ContractVersion;
+pub use error::{ErrorCode, ProtocolError};
+pub use frame::{FrameError, MAX_FRAME_SIZE, read_frame, write_frame};
+pub use method::Method;
+pub use session::SessionId;
+pub use tools::{ToolDefinition, tools};
+pub use wire::{ErrorObject, JSONRPC_VERSION, Request, Response};
+
+/// Semver of this contract crate.
+pub const CONTRACT_SEMVER: &str = env!("CARGO_PKG_VERSION");
+/// Protocol major version served by the daemon.
+pub const PROTOCOL_MAJOR: u32 = 1;
+/// Oldest client major version the daemon accepts.
+pub const MIN_CLIENT_MAJOR: u32 = 1;
