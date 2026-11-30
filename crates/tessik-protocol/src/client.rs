@@ -140,7 +140,7 @@ impl Client {
 
 fn frame_error(error: FrameError) -> ProtocolError {
     match error {
-        FrameError::TooLarge => {
+        FrameError::TooLarge { .. } => {
             ProtocolError::new(ErrorCode::FrameTooLarge, "frame exceeds the 1 MiB limit")
         }
         FrameError::Io(source) => {
