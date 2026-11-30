@@ -1,0 +1,64 @@
+name: Promote working to main
+
+# Every push to `working` (a merged feature PR) opens or refreshes the
+# `working` -> `main` promotion PR. Merging that PR is the human gate.
+
+on:
+  push:
+    branches: [working]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: promote-working
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    name: Open promotion PR
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Open or refresh the working -> main PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          open_count="$(gh pr list --base main --head working --state open --json number --jq 'length')"
+          if [ "$open_count" != "0" ]; then
+            echo "A working -> main promotion PR is already open."
+            exit 0
+          fi
+
+          ahead="$(git rev-list --count origin/main..origin/working)"
+          if [ "$ahead" = "0" ]; then
+            echo "working is not ahead of main; nothing to promote."
+            exit 0
+          fi
+
+          {
+            echo "## Summary"
+            echo
+            echo "Automated promotion of \`working\` into \`main\`."
+            echo
+            echo "\`CI\` passed on \`working\`. This PR requires a human merge;"
+            echo "auto-merge is intentionally not enabled."
+            echo
+            echo "<details><summary>Commits</summary>"
+            echo
+            git log --format='- %h %s' origin/main..origin/working
+            echo
+            echo "</details>"
+          } > promotion-body.md
+
+          gh pr create \
+            --base main \
+            --head working \
+            --title "Promote working to main" \
+            --body-file promotion-body.md

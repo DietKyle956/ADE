@@ -1,0 +1,23 @@
+name: Main guard
+
+# The server-side gate behind .githooks/pre-push. It also covers a clone with no
+# hooks installed and a push made with --no-verify.
+on:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  main-guard:
+    name: Main guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Require a merge commit
+        env:
+          GITHUB_EVENT_BEFORE: ${{ github.event.before }}
+        run: bash scripts/check-main-merge.sh

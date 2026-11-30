@@ -1,0 +1,39 @@
+name: Auto-merge to working
+
+# Feature PRs targeting `working` merge themselves once required checks pass.
+# The required check (`CI`) comes from branch protection on `working`, so
+# without it native auto-merge would have nothing to wait for.
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+    branches: [working]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: auto-merge-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  enable-auto-merge:
+    name: Enable auto-merge
+    if: >-
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Enable auto-merge with a merge commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          already="$(gh pr view "$PR_URL" --json autoMergeRequest --jq '.autoMergeRequest != null')"
+          if [ "$already" = "true" ]; then
+            echo "Auto-merge already enabled."
+            exit 0
+          fi
+          gh pr merge --auto --merge "$PR_URL"
