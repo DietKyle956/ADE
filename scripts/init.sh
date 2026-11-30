@@ -6,8 +6,8 @@ set -euo pipefail
 
 PROJECT_NAME="Tessik"
 INSTALL_CMD="cargo fetch"
-CHECK_CMD="cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test --all-targets"
-BUILD_CMD="cargo build"
+CHECK_CMD="cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace --all-targets"
+BUILD_CMD="cargo build --workspace"
 START_CMD="true"
 
 BASH_BIN="${BASH:-bash}"
