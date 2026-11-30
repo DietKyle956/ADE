@@ -2,7 +2,8 @@
 
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
-/// Largest frame payload accepted on either side.
+/// Largest frame accepted on either side, measured on the raw line including
+/// its trailing newline delimiter.
 pub const MAX_FRAME_SIZE: usize = 1024 * 1024;
 
 /// Framing failures.
@@ -30,6 +31,10 @@ where
 }
 
 /// Reads one JSON line, returning `None` at a clean EOF.
+///
+/// The [`MAX_FRAME_SIZE`] cap applies to the raw line as read from the
+/// stream, including its trailing newline delimiter, and is checked before
+/// the delimiter is stripped.
 pub async fn read_frame<R>(reader: &mut R) -> Result<Option<Vec<u8>>, FrameError>
 where
     R: AsyncBufRead + Unpin,
@@ -39,14 +44,14 @@ where
     if read == 0 {
         return Ok(None);
     }
+    if frame.len() > MAX_FRAME_SIZE {
+        return Err(FrameError::TooLarge);
+    }
     if frame.last() == Some(&b'\n') {
         frame.pop();
         if frame.last() == Some(&b'\r') {
             frame.pop();
         }
-    }
-    if frame.len() > MAX_FRAME_SIZE {
-        return Err(FrameError::TooLarge);
     }
     Ok(Some(frame))
 }

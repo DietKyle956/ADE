@@ -61,18 +61,21 @@ static TOOLS: LazyLock<[ToolDefinition; TOOL_COUNT]> = LazyLock::new(|| {
         },
         ToolDefinition {
             name: "click",
-            description: "Click the element matching a selector.",
-            input_schema: schema(json!({ "selector": { "type": "string" } }), &["selector"]),
+            description: "Click the element identified by a stable accessibility ref from a snapshot.",
+            input_schema: schema(
+                json!({ "ref": { "type": "string", "description": "Stable accessibility ref from a snapshot." } }),
+                &["ref"],
+            ),
         },
         ToolDefinition {
             name: "type",
-            description: "Type text into the element matching a selector.",
+            description: "Type text into the element identified by a stable accessibility ref from a snapshot.",
             input_schema: schema(
                 json!({
-                    "selector": { "type": "string" },
-                    "text": { "type": "string" },
+                    "ref": { "type": "string", "description": "Stable accessibility ref from a snapshot." },
+                    "text": { "type": "string", "description": "Text to type." },
                 }),
-                &["selector", "text"],
+                &["ref", "text"],
             ),
         },
         ToolDefinition {
@@ -85,13 +88,13 @@ static TOOLS: LazyLock<[ToolDefinition; TOOL_COUNT]> = LazyLock::new(|| {
         },
         ToolDefinition {
             name: "wait",
-            description: "Wait for a duration or for a selector to appear.",
+            description: "Wait until the element with a stable accessibility ref reaches the expected state.",
             input_schema: schema(
                 json!({
-                    "ms": { "type": "integer", "minimum": 0 },
-                    "selector": { "type": "string" },
+                    "ref": { "type": "string", "description": "Stable accessibility ref from a snapshot." },
+                    "state": { "type": "string", "description": "Expected state, e.g. visible." },
                 }),
-                &[],
+                &["ref", "state"],
             ),
         },
         ToolDefinition {
@@ -104,8 +107,8 @@ static TOOLS: LazyLock<[ToolDefinition; TOOL_COUNT]> = LazyLock::new(|| {
         },
         ToolDefinition {
             name: "report",
-            description: "Record a progress or status report for the session.",
-            input_schema: schema(json!({ "message": { "type": "string" } }), &["message"]),
+            description: "Return the accumulated Evidence Bundle and create a Checkpoint.",
+            input_schema: schema(json!({}), &[]),
         },
         ToolDefinition {
             name: "artifact_get",

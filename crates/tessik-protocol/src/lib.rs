@@ -1,4 +1,4 @@
-//! The Tessik contract: wire types, methods, tools, framing, and a blocking
+//! The Tessik contract: wire types, methods, tools, framing, and an async
 //! request client. Every surface depends on this crate.
 
 pub mod client;

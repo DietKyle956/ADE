@@ -81,15 +81,18 @@ pub async fn run(args: Args) -> Result<(), DaemonError> {
             source,
         })?;
 
-    let listener = UnixListener::bind(&args.socket).map_err(|source| DaemonError::Bind {
-        path: args.socket.clone(),
-        source,
-    })?;
-
+    // Install shutdown handlers before binding: once the socket path exists a
+    // signal must still reach the accept loop, otherwise the process could die
+    // and leave the socket file behind.
     let mut sigterm =
         signal(SignalKind::terminate()).map_err(|source| DaemonError::Signal { source })?;
     let mut sigint =
         signal(SignalKind::interrupt()).map_err(|source| DaemonError::Signal { source })?;
+
+    let listener = UnixListener::bind(&args.socket).map_err(|source| DaemonError::Bind {
+        path: args.socket.clone(),
+        source,
+    })?;
 
     let mut connections = JoinSet::new();
     loop {

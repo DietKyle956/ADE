@@ -16,7 +16,8 @@ use crate::wire::{Request, Response};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// A synchronous request/response client. Only one request may be in flight.
+/// An async request/response client allowing exactly one in-flight request per
+/// connection.
 #[derive(Debug)]
 pub struct Client {
     stream: BufReader<UnixStream>,
