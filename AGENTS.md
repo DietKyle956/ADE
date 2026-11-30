@@ -54,6 +54,8 @@ The required loop for every task:
 
 Hard rules:
 
+- Repository-level GitHub auto-merge is disabled. The `Auto-merge to working`
+  workflow owns the merge; `gh pr merge --auto` is not the path and will fail.
 - NEVER push to `main`. `.githooks/pre-push` refuses it, and `CI` still checks
   the result. Only a human merges `working` into `main`.
 - `main` accepts merge commits only. `scripts/check-main-merge.sh` runs on every
