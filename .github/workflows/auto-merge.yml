@@ -71,3 +71,13 @@ jobs:
 
           gh pr merge "$PR_URL" --merge --match-head-commit "$EXPECTED_SHA"
           ./scripts/open-promotion-pr.sh main working
+      - name: Delete the merged branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          if git ls-remote --exit-code --heads origin "$HEAD_REF" >/dev/null 2>&1; then
+            git push origin --delete "$HEAD_REF"
+          else
+            echo "$HEAD_REF is already deleted."
+          fi
