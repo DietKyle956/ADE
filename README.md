@@ -6,7 +6,9 @@ Tessik is the execution and verification infrastructure for autonomous software
 development. It is not another coding agent, IDE, or orchestration framework.
 
 See [`Product Brief Tessik.md`](Product%20Brief%20Tessik.md) for the product
-definition. V1 scope is set; implementation is in progress.
+definition. V1 scope is set; implementation is in progress. See
+[`docs/contract.md`](docs/contract.md) for the wire Contract: transport, result
+envelope, and version negotiation.
 
 ## Development
 

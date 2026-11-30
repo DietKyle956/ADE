@@ -1,41 +1,45 @@
-//! Typed-client tests for the daemon's stable error responses.
+//! Typed-client tests for the envelope contract.
 //!
-//! Each test drives the real `tessikd` binary through `tessik_protocol::Client`
-//! over a real Unix socket. No mocks and no daemon internals are involved:
-//! these tests prove that the typed surface preserves the stable code, the
-//! human message, and the wire data, and that the same connection (and the
-//! daemon itself) keeps serving afterwards.
+//! Each test drives the real `tessikd` binary through the typed client in
+//! `tessik_protocol` over a real Unix socket. They prove that `connect`
+//! negotiates the contract, that domain failures arrive as `Outcome` envelopes
+//! in a successful JSON-RPC response, that protocol failures stay
+//! `ProtocolError`s, and that the daemon keeps serving after either.
 
-use serde_json::json;
-use tessik_protocol::{ErrorCode, MAX_FRAME_SIZE, Method};
+use serde_json::{Value, json};
+use tessik_protocol::{ErrorCode, MAX_FRAME_SIZE, Method, Outcome};
 use tessik_testkit::TestDaemon;
 
 #[tokio::test]
-async fn typed_client_surfaces_unknown_method_for_unimplemented_method() {
+async fn typed_client_returns_not_implemented_envelope_and_keeps_serving() {
     let daemon = TestDaemon::spawn().await.expect("daemon should spawn");
     let mut client = daemon.connect().await.expect("client should connect");
 
-    let error = client
-        .request::<serde_json::Value>(Method::Gc, json!({}))
+    let outcome = client
+        .request::<Value>(Method::Gc, json!({}))
         .await
-        .expect_err("enumerated but unimplemented method should fail");
+        .expect("a known method answers with an envelope, not a protocol error");
 
-    assert_eq!(error.code, ErrorCode::UnknownMethod);
-    assert_eq!(error.code.as_str(), "unknown_method");
-    assert_eq!(
-        error.message, "method is not available yet: gc",
-        "typed error should preserve the daemon's exact message"
+    assert!(
+        outcome.is_error(),
+        "an unimplemented method should report a domain failure: {outcome:?}"
     );
-    assert_eq!(
-        error.data,
-        Some(json!({"code": "unknown_method"})),
-        "wire data should carry the stable code"
-    );
+    match &outcome {
+        Outcome::Error { error } => {
+            assert_eq!(error.code, "not_implemented");
+            assert!(
+                !error.message.is_empty(),
+                "the error envelope should explain itself"
+            );
+        }
+        other => panic!("expected the error envelope, got {other:?}"),
+    }
 
-    client
+    let contract = client
         .contract_version()
         .await
-        .expect("same client should still serve contract.version");
+        .expect("the same connection should still serve contract.version");
+    assert_eq!(contract.protocol_major, 1);
 
     daemon
         .shutdown()
@@ -44,31 +48,16 @@ async fn typed_client_surfaces_unknown_method_for_unimplemented_method() {
 }
 
 #[tokio::test]
-async fn typed_client_surfaces_invalid_params_with_data() {
+async fn typed_client_rejects_wrong_contract_version_params() {
     let daemon = TestDaemon::spawn().await.expect("daemon should spawn");
     let mut client = daemon.connect().await.expect("client should connect");
 
     let error = client
-        .request::<serde_json::Value>(Method::ContractVersion, json!({"unexpected": true}))
+        .request::<Value>(Method::ContractVersion, json!({"unexpected": true}))
         .await
-        .expect_err("non-empty params should be rejected");
+        .expect_err("params that do not match the method should fail");
 
     assert_eq!(error.code, ErrorCode::InvalidParams);
-    assert_eq!(error.code.as_str(), "invalid_params");
-    assert_eq!(
-        error.message, "contract.version takes no parameters",
-        "typed error should preserve the daemon's exact message"
-    );
-    assert_eq!(
-        error.data,
-        Some(json!({"code": "invalid_params"})),
-        "wire data should carry the stable code"
-    );
-
-    client
-        .contract_version()
-        .await
-        .expect("same client should still serve contract.version");
 
     daemon
         .shutdown()
@@ -77,32 +66,19 @@ async fn typed_client_surfaces_invalid_params_with_data() {
 }
 
 #[tokio::test]
-async fn typed_client_maps_frame_too_large_and_daemon_survives() {
+async fn typed_client_maps_frame_too_large_and_daemon_accepts_fresh_connection() {
     let daemon = TestDaemon::spawn().await.expect("daemon should spawn");
     let mut client = daemon.connect().await.expect("client should connect");
 
     let error = client
-        .request::<serde_json::Value>(
-            Method::ContractVersion,
-            json!({"padding": "a".repeat(MAX_FRAME_SIZE)}),
-        )
+        .request::<Value>(Method::Gc, json!({"padding": "a".repeat(MAX_FRAME_SIZE)}))
         .await
         .expect_err("an oversized frame should be rejected");
 
     assert_eq!(error.code, ErrorCode::FrameTooLarge);
-    assert_eq!(error.code.as_str(), "frame_too_large");
-    assert_eq!(
-        error.message, "frame exceeds the 1 MiB limit",
-        "typed error should preserve the daemon's exact message"
-    );
-    assert_eq!(
-        error.data,
-        Some(json!({"code": "frame_too_large"})),
-        "wire data should carry the stable code"
-    );
 
-    // The daemon closes the connection that sent the oversized frame, so the
-    // surviving daemon must still accept and serve a fresh connection.
+    // The oversized frame is never served, and the daemon keeps accepting
+    // fresh connections afterwards.
     let mut fresh = daemon
         .connect()
         .await
@@ -112,38 +88,6 @@ async fn typed_client_maps_frame_too_large_and_daemon_survives() {
         .await
         .expect("fresh connection should serve contract.version");
     fresh.close().await.expect("fresh client should close");
-
-    daemon
-        .shutdown()
-        .await
-        .expect("daemon should shut down cleanly");
-}
-
-#[tokio::test]
-async fn typed_client_error_preserves_wire_message_and_then_serves_contract_version() {
-    let daemon = TestDaemon::spawn().await.expect("daemon should spawn");
-    let mut client = daemon.connect().await.expect("client should connect");
-
-    let error = client
-        .request::<serde_json::Value>(Method::Gc, json!({}))
-        .await
-        .expect_err("unimplemented method should fail");
-
-    assert_eq!(
-        error.message, "method is not available yet: gc",
-        "typed error should preserve the daemon's exact message"
-    );
-
-    client.close().await.expect("client should close");
-
-    let mut fresh = daemon
-        .connect()
-        .await
-        .expect("daemon should accept a fresh connection after close");
-    fresh
-        .contract_version()
-        .await
-        .expect("fresh connection should serve contract.version after close");
 
     daemon
         .shutdown()

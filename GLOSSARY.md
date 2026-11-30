@@ -36,6 +36,11 @@ _Avoid_: API (that is the Contract), adapter, client
 The versioned RPC schema that every Integration Surface shares.
 _Avoid_: protocol, interface
 
+**Envelope**:
+The single result object every Contract method returns: a `status` of `ok`,
+`degraded`, or `error` with `data` or a domain `error`.
+_Avoid_: response, payload, wrapper
+
 **Capability**:
 A class of operation an Agent can request, such as browser, filesystem, or language intelligence.
 _Avoid_: tool (a single callable operation), feature, integration
