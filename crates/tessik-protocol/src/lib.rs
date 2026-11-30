@@ -6,7 +6,9 @@ pub mod clock;
 pub mod contract;
 pub mod error;
 pub mod frame;
+pub mod logging;
 pub mod method;
+pub mod paths;
 pub mod session;
 pub mod tools;
 pub mod wire;
@@ -16,7 +18,12 @@ pub use clock::{Clock, SystemClock};
 pub use contract::ContractVersion;
 pub use error::{ErrorCode, ProtocolError};
 pub use frame::{FrameError, MAX_FRAME_SIZE, read_frame, write_frame};
+pub use logging::{LOG_FILTER_ENV, init_logging};
 pub use method::Method;
+pub use paths::{
+    DataPath, PathError, PathInputs, ResolvedPaths, SocketPath, resolve, resolve_data_dir,
+    resolve_socket,
+};
 pub use session::SessionId;
 pub use tools::{ToolDefinition, tools};
 pub use wire::{ErrorObject, JSONRPC_VERSION, Request, Response};
