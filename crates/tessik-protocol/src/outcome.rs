@@ -7,10 +7,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Stable tool error code for an unknown Tool name.
-pub const UNKNOWN_TOOL: &str = "unknown_tool";
-/// Stable tool error code for an unknown Session id.
-pub const UNKNOWN_SESSION: &str = "unknown_session";
 /// Stable tool error code for a known method whose Feature has not landed.
 pub const NOT_IMPLEMENTED: &str = "not_implemented";
 
@@ -87,8 +83,9 @@ impl<T> Outcome<T> {
 
     /// Returns whether this envelope is a domain failure.
     ///
-    /// MCP's `isError` mapping and the CLI exit-code policy share this
-    /// predicate instead of matching the variants themselves.
+    /// It is the one predicate consumers share (for example MCP's `isError`
+    /// mapping or a CLI exit-code policy) instead of matching the variants
+    /// themselves.
     pub fn is_error(&self) -> bool {
         matches!(self, Self::Error { .. })
     }

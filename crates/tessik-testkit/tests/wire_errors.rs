@@ -10,6 +10,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use tessik_protocol::method::{ALL_METHODS, Method};
 use tessik_protocol::{ContractVersion, Outcome, Response};
 use tessik_testkit::TestDaemon;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -149,8 +150,24 @@ fn assert_version_mismatch(response: &Response, id: u64) {
     );
 }
 
+/// Asserts a decoded contract version carries the literal values this build
+/// serves on the wire.
+fn assert_literal_contract_version(version: &ContractVersion) {
+    assert_eq!(version.semver, "0.1.0", "unexpected contract semver");
+    assert_eq!(version.protocol_major, 1, "unexpected protocol major");
+    assert_eq!(
+        version.min_client_major, 1,
+        "unexpected minimum client major"
+    );
+    assert!(
+        version.capabilities.is_empty(),
+        "unexpected capabilities: {:?}",
+        version.capabilities
+    );
+}
+
 /// Asserts a response is a successful handshake whose `result` is an `ok`
-/// envelope carrying `ContractVersion::current()`.
+/// envelope carrying the literal contract version fields.
 fn assert_contract_version_success(response: &Response, id: u64) -> ContractVersion {
     assert_eq!(response.id, Some(id), "response id should echo the request");
     assert!(
@@ -170,7 +187,7 @@ fn assert_contract_version_success(response: &Response, id: u64) -> ContractVers
         .expect("handshake result should decode as an envelope");
     match envelope {
         Outcome::Ok { data } => {
-            assert_eq!(data, ContractVersion::current());
+            assert_literal_contract_version(&data);
             data
         }
         other => panic!("expected an ok envelope, got {other:?}"),
@@ -251,7 +268,7 @@ async fn raw_malformed_json_returns_parse_error_and_daemon_keeps_serving() {
         .connect()
         .await
         .expect("typed client should connect after the parse error");
-    assert_eq!(client.version().clone(), ContractVersion::current());
+    assert_literal_contract_version(client.version());
     client.close().await.expect("client should close cleanly");
 
     daemon
@@ -311,6 +328,34 @@ async fn raw_known_method_before_handshake_returns_version_mismatch() {
 }
 
 #[tokio::test]
+async fn raw_every_known_method_except_contract_version_before_handshake_is_version_mismatch() {
+    let daemon = TestDaemon::spawn()
+        .await
+        .expect("daemon should become ready");
+
+    let mut connection = RawConnection::connect(daemon.socket_path()).await;
+    let mut id = 50;
+    for method in ALL_METHODS
+        .into_iter()
+        .filter(|method| *method != Method::ContractVersion)
+    {
+        let response = connection
+            .round_trip(&request_line(id, method.as_str(), json!({})))
+            .await;
+        assert_version_mismatch(&response, id);
+        id += 1;
+    }
+
+    let follow_up = connection.round_trip(&contract_version_request(id)).await;
+    assert_contract_version_success(&follow_up, id);
+
+    daemon
+        .shutdown()
+        .await
+        .expect("daemon should shut down cleanly");
+}
+
+#[tokio::test]
 async fn raw_bad_handshake_params_return_invalid_params_and_leave_unnegotiated() {
     let daemon = TestDaemon::spawn()
         .await
@@ -321,6 +366,7 @@ async fn raw_bad_handshake_params_return_invalid_params_and_leave_unnegotiated()
         json!({}),
         json!({ "client_protocol_major": "1" }),
         json!({ "unexpected": true }),
+        json!({ "client_protocol_major": 1, "extra": true }),
     ];
     for (index, params) in cases.into_iter().enumerate() {
         let id = 20 + index as u64;
@@ -447,7 +493,7 @@ async fn daemon_survives_every_raw_error_path() {
         .connect()
         .await
         .expect("fresh typed client should connect after every error path");
-    assert_eq!(client.version().clone(), ContractVersion::current());
+    assert_literal_contract_version(client.version());
     client.close().await.expect("client should close cleanly");
 
     daemon

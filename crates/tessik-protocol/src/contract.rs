@@ -55,6 +55,7 @@ impl ContractVersion {
 /// The field is required: a client must name the protocol major it speaks, so
 /// a handshake with no version cannot be mistaken for a compatible one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ContractVersionParams {
     /// Protocol major version the client speaks.
     pub client_protocol_major: u32,
