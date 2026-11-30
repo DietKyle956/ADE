@@ -1,13 +1,16 @@
 //! Tessik command-line client (walking skeleton).
 //!
-//! This build ships one command, [`CliCommand::Version`], which reports the
-//! local client version and the daemon's contract version. [`run`] holds the
-//! behavior so `main` stays a thin process shim that maps errors to an exit
-//! code.
+//! This build ships two commands. [`CliCommand::Version`] reports the local
+//! client version and the daemon's contract version. [`CliCommand::Paths`]
+//! prints the socket and data-directory paths the client resolved, which makes
+//! the precedence rules (flag, then environment, then XDG default) observable.
+//! [`run`] holds the behavior so `main` stays a thin process shim that maps
+//! errors to an exit code.
 
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
+use tessik_protocol::paths::{PathError, PathInputs, resolve, resolve_socket};
 use tessik_protocol::{Client, ProtocolError};
 
 /// Parsed command line for the `tessik` binary.
@@ -17,6 +20,9 @@ pub struct Cli {
     /// Unix socket path of the running daemon.
     #[arg(long, global = true, value_name = "PATH")]
     pub socket: Option<PathBuf>,
+    /// Directory holding daemon state.
+    #[arg(long = "data-dir", global = true, value_name = "PATH")]
+    pub data_dir: Option<PathBuf>,
     #[command(subcommand)]
     pub command: CliCommand,
 }
@@ -26,6 +32,8 @@ pub struct Cli {
 pub enum CliCommand {
     /// Print the client version and the daemon's contract version.
     Version,
+    /// Print the resolved socket and data-directory paths.
+    Paths,
 }
 
 /// Runs the parsed command line to completion.
@@ -35,8 +43,20 @@ pub enum CliCommand {
 pub async fn run(cli: Cli) -> Result<(), CliError> {
     match cli.command {
         CliCommand::Version => {
-            let socket = cli.socket.ok_or(CliError::MissingSocket)?;
-            version(&socket).await
+            // Resolve only the socket: `version` needs the daemon socket and
+            // must keep working when no data directory can be resolved.
+            let socket = resolve_socket(cli.socket.as_deref(), &PathInputs::from_env())?;
+            version(&socket.socket).await
+        }
+        CliCommand::Paths => {
+            let paths = resolve(
+                cli.socket.as_deref(),
+                cli.data_dir.as_deref(),
+                &PathInputs::from_env(),
+            )?;
+            println!("socket {}", paths.socket.display());
+            println!("data-dir {}", paths.data_dir.display());
+            Ok(())
         }
     }
 }
@@ -58,9 +78,9 @@ async fn version(socket: &Path) -> Result<(), CliError> {
 /// Failures [`run`] reports to the process shim.
 #[derive(Debug, thiserror::Error)]
 pub enum CliError {
-    /// The command needs a daemon socket but none was given.
-    #[error("`version` requires --socket <PATH>")]
-    MissingSocket,
+    /// The socket or data-directory path could not be resolved.
+    #[error(transparent)]
+    Paths(#[from] PathError),
     /// The daemon was unreachable or answered with a protocol error.
     #[error(transparent)]
     Protocol(#[from] ProtocolError),
