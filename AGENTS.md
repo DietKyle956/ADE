@@ -1,7 +1,7 @@
 # AGENTS.md
 
 Tessik is the execution and verification infrastructure for autonomous software
-development. This is a Rust crate. Read `Product Brief Tessik.md` for product
+development. This is a Rust workspace. Read `Product Brief Tessik.md` for product
 context; V1 scope is set in the brief and implementation is in progress.
 
 The Curved project key remains `ADE` after the product rename; issue keys and
@@ -92,17 +92,27 @@ ADE-<n>-<slug>        one branch per Curved issue
 ## Rust Conventions
 
 - Format with `cargo fmt --all`. Do not hand-format code.
-- Lint with `cargo clippy --all-targets -- -D warnings`; warnings are errors in
-  CI.
-- Tests are `cargo test --all-targets`. Add tests for behavior, boundaries,
-  invariants, transitions, and error paths. Do not test wiring or tautologies.
-- `src/` is the source tree. Generated output goes to `target/`, which is
-  gitignored.
+- Lint with `cargo clippy --workspace --all-targets -- -D warnings`; warnings are
+  errors in CI.
+- Tests are `cargo test --workspace --all-targets`. Add tests for behavior,
+  boundaries, invariants, transitions, and error paths. Do not test wiring or
+  tautologies.
+- Container tests need a real runtime, so keep them out of the ordinary run: a
+  container test is a test function named `container_<something>` and carries
+  `#[ignore = "requires container runtime"]`. A plain
+  `cargo test --workspace --all-targets` skips them; CI's Docker job runs
+  `cargo test --workspace --all-targets -- --ignored container_`, and the
+  `container_` name prefix is its filter. Nothing in F1 is container-marked yet.
+- `crates/` is the source tree, one directory per workspace member. Generated
+  output goes to `target/`, which is gitignored.
 
 ## Verification
 
-`./scripts/init.sh` is the full baseline: it prints recent commits, runs
-`cargo fetch`, then the check command (fmt, clippy, tests), then `cargo build`.
+`./scripts/init.sh` is the full baseline, and every step is workspace-wide: it
+prints recent commits, runs `cargo fetch`, then `cargo build --workspace`, then
+`cargo fmt --all -- --check`,
+`cargo clippy --workspace --all-targets -- -D warnings`, and
+`cargo test --workspace --all-targets`.
 `./scripts/init.sh --no-install` re-runs only checks and build, offline.
 
 Before reporting done, run `./scripts/clean-state.sh`. It re-runs the baseline
