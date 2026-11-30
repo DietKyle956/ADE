@@ -57,13 +57,11 @@ async fn walking_skeleton_process_flow() {
     );
     client.close().await.expect("client should close cleanly");
 
-    let cli = tessik_testkit::binary("tessik").expect("tessik CLI should be built");
-    let output = tokio::process::Command::new(cli)
-        .arg("--socket")
-        .arg(&socket)
+    let output = daemon
+        .cli()
+        .expect("tessik CLI should be built")
         .arg("version")
         .output()
-        .await
         .expect("tessik CLI should run");
     assert!(
         output.status.success(),

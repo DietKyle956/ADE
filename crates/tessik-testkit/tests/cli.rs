@@ -4,22 +4,7 @@
 //! daemon and assert observable bytes, exit codes, and stderr diagnostics.
 //! They never reach into CLI internals.
 
-use std::ffi::OsStr;
-use std::process::{Output, Stdio};
-
-use tessik_testkit::{TestDaemon, binary};
-use tokio::process::Command;
-
-/// Runs a compiled binary with `args`, capturing stdout and stderr.
-async fn run(program: &str, args: &[&OsStr]) -> Output {
-    let binary = binary(program).expect("binary should be built");
-    Command::new(binary)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .expect("process should run")
-}
+use tessik_testkit::{TestCommand, TestDaemon};
 
 /// Renders captured bytes for assertion messages.
 fn text(bytes: &[u8]) -> String {
@@ -32,15 +17,12 @@ async fn cli_version_prints_client_and_contract_versions() {
         .await
         .expect("daemon should become ready");
 
-    let output = run(
-        "tessik",
-        &[
-            OsStr::new("--socket"),
-            daemon.socket_path().as_os_str(),
-            OsStr::new("version"),
-        ],
-    )
-    .await;
+    let output = daemon
+        .cli()
+        .expect("tessik CLI should be built")
+        .arg("version")
+        .output()
+        .expect("tessik CLI should run");
 
     assert!(
         output.status.success(),
@@ -66,7 +48,11 @@ async fn version_flags_work_without_a_daemon() {
         ("tessikd", "tessikd 0.1.0\n"),
         ("tessik-mcp", "tessik-mcp 0.1.0\n"),
     ] {
-        let output = run(program, &[OsStr::new("--version")]).await;
+        let output = TestCommand::binary(program)
+            .expect("binary should be built")
+            .arg("--version")
+            .output()
+            .expect("process should run");
         assert!(
             output.status.success(),
             "`{program} --version` failed with {}; stderr: {}",
@@ -86,15 +72,13 @@ async fn cli_version_reports_daemon_unavailable() {
     let dir = tempfile::tempdir().expect("temporary directory should be created");
     let socket = dir.path().join("missing.sock");
 
-    let output = run(
-        "tessik",
-        &[
-            OsStr::new("--socket"),
-            socket.as_os_str(),
-            OsStr::new("version"),
-        ],
-    )
-    .await;
+    let output = TestCommand::binary("tessik")
+        .expect("tessik CLI should be built")
+        .arg("--socket")
+        .arg(&socket)
+        .arg("version")
+        .output()
+        .expect("tessik CLI should run");
 
     assert!(
         !output.status.success(),
@@ -110,7 +94,11 @@ async fn cli_version_reports_daemon_unavailable() {
 
 #[tokio::test]
 async fn cli_version_requires_a_socket() {
-    let output = run("tessik", &[OsStr::new("version")]).await;
+    let output = TestCommand::binary("tessik")
+        .expect("tessik CLI should be built")
+        .arg("version")
+        .output()
+        .expect("tessik CLI should run");
 
     assert!(
         !output.status.success(),
