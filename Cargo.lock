@@ -405,7 +405,9 @@ name = "tessik-daemon"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "serde_json",
  "tessik-protocol",
+ "thiserror",
  "tokio",
 ]
 
