@@ -91,23 +91,3 @@ async fn cli_version_reports_daemon_unavailable() {
         "stderr should name the stable daemon_unavailable code; got: {stderr}"
     );
 }
-
-#[tokio::test]
-async fn cli_version_requires_a_socket() {
-    let output = TestCommand::binary("tessik")
-        .expect("tessik CLI should be built")
-        .arg("version")
-        .output()
-        .expect("tessik CLI should run");
-
-    assert!(
-        !output.status.success(),
-        "`tessik version` without a socket unexpectedly succeeded with {}",
-        output.status
-    );
-    let stderr = text(&output.stderr);
-    assert!(
-        !stderr.trim().is_empty(),
-        "`tessik version` without a socket should print a usage diagnostic to stderr"
-    );
-}

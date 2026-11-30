@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 use tessik_protocol::Client;
+use tessik_protocol::paths::{APP_DIR, DATA_DIR_ENV, SOCKET_ENV, SOCKET_FILE};
 use tokio::time::sleep;
 
 /// Name of the daemon binary this testkit spawns.
@@ -67,6 +68,9 @@ pub enum TestkitError {
     /// Local filesystem work failed.
     #[error("testkit I/O failed: {0}")]
     Io(#[from] io::Error),
+    /// A child process outlived its output budget.
+    #[error("`{program}` did not exit within {timeout:?}")]
+    CommandTimeout { program: String, timeout: Duration },
     /// The typed client reported a protocol error.
     #[error("protocol error: {0}")]
     Protocol(#[from] tessik_protocol::ProtocolError),
@@ -205,18 +209,99 @@ impl TestCommand {
             .output()
             .map_err(|source| TestkitError::Spawn { name, source })
     }
+
+    /// Runs the process, failing with [`TestkitError::CommandTimeout`] if it
+    /// has not exited within `timeout`.
+    ///
+    /// The stdin/stdout/stderr setup and the cleared environment match
+    /// [`TestCommand::output`]. On timeout the child is killed and reaped
+    /// before the error is returned.
+    pub fn output_within(self, timeout: Duration) -> Result<std::process::Output, TestkitError> {
+        /// How often the child is polled for exit.
+        const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+        let name = self.program.display().to_string();
+        let mut command = std::process::Command::new(&self.program);
+        command
+            .args(&self.args)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (key, value) in &self.envs {
+            command.env(key, value);
+        }
+
+        let mut child = command.spawn().map_err(|source| TestkitError::Spawn {
+            name: name.clone(),
+            source,
+        })?;
+
+        let started = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    return child
+                        .wait_with_output()
+                        .map_err(|source| TestkitError::Spawn { name, source });
+                }
+                Ok(None) => {
+                    if started.elapsed() >= timeout {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(TestkitError::CommandTimeout {
+                            program: name,
+                            timeout,
+                        });
+                    }
+                    std::thread::sleep(POLL_INTERVAL);
+                }
+                Err(source) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(TestkitError::Spawn { name, source });
+                }
+            }
+        }
+    }
 }
 
-/// Binary overrides for the processes the testkit drives.
-///
-/// Both fields default to `None`, which resolves each binary by searching next
-/// to the test executable as [`binary`] does.
-#[derive(Debug, Default, Clone)]
+/// How the testkit points a spawned daemon at its socket and data directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonPaths {
+    /// Explicit `--socket`/`--data-dir` flags into the daemon temp dir (default).
+    Flags,
+    /// Isolated XDG env only, no path flags.
+    Xdg,
+    /// `TESSIK_SOCKET`/`TESSIK_DATA_DIR` overrides plus decoy XDG dirs, no path flags.
+    EnvOverrides,
+    /// Caller-supplied explicit flags, combined with `config.env`.
+    Explicit { socket: PathBuf, data_dir: PathBuf },
+}
+
+/// Knobs for spawning a daemon: binary overrides, extra child-only environment,
+/// and how the socket and data directory are conveyed.
+#[derive(Debug, Clone)]
 pub struct TestDaemonConfig {
     /// Explicit `tessikd` binary to spawn.
     pub daemon_binary: Option<PathBuf>,
     /// Explicit `tessik` binary to drive through [`TestDaemon::cli`].
     pub cli_binary: Option<PathBuf>,
+    /// Extra child-only env vars applied after the mode vars (these win on conflict).
+    pub env: Vec<(OsString, OsString)>,
+    /// How the socket and data directory are pointed at.
+    pub paths: DaemonPaths,
+}
+
+impl Default for TestDaemonConfig {
+    fn default() -> Self {
+        Self {
+            daemon_binary: None,
+            cli_binary: None,
+            env: Vec::new(),
+            paths: DaemonPaths::Flags,
+        }
+    }
 }
 
 /// A running `tessikd` child together with its private temporary directory.
@@ -229,11 +314,135 @@ pub struct TestDaemon {
     pid: u32,
     socket: PathBuf,
     data_dir: PathBuf,
+    runtime_dir: PathBuf,
+    xdg_runtime_dir: Option<PathBuf>,
+    xdg_data_home: Option<PathBuf>,
+    env: Vec<(OsString, OsString)>,
     stdout_path: PathBuf,
     stderr_path: PathBuf,
     cli_binary: Option<PathBuf>,
     // Set once the child has been reaped, so Drop never signals a stale pid.
     finished: bool,
+}
+
+/// The paths and child environment a spawn mode implies.
+struct SpawnLayout {
+    socket: PathBuf,
+    data_dir: PathBuf,
+    runtime_dir: PathBuf,
+    xdg_runtime_dir: Option<PathBuf>,
+    xdg_data_home: Option<PathBuf>,
+    env: Vec<(OsString, OsString)>,
+    args: Vec<OsString>,
+}
+
+/// Computes the socket, data dir, runtime dir, child env, and CLI args for a
+/// spawn mode inside `tmp`.
+///
+/// `extra_env` is applied after the mode's own variables and wins on conflict,
+/// matching how later [`std::process::Command::env`] calls override earlier
+/// ones.
+fn resolve_layout(
+    paths: DaemonPaths,
+    tmp: &Path,
+    extra_env: &[(OsString, OsString)],
+) -> SpawnLayout {
+    let mut env: Vec<(OsString, OsString)> = Vec::new();
+    let mut args: Vec<OsString> = Vec::new();
+
+    let (socket, data_dir, runtime_dir, xdg_runtime_dir, xdg_data_home) = match paths {
+        DaemonPaths::Flags => {
+            let socket = tmp.join(SOCKET_FILE);
+            let data_dir = tmp.join("data");
+            args.push("--socket".into());
+            args.push(socket.clone().into_os_string());
+            args.push("--data-dir".into());
+            args.push(data_dir.clone().into_os_string());
+            (socket, data_dir, tmp.to_path_buf(), None, None)
+        }
+        DaemonPaths::Xdg => {
+            let xdg_runtime_dir = tmp.join("xdg").join("runtime");
+            let xdg_data_home = tmp.join("xdg").join("data");
+            env.push((
+                OsString::from("XDG_RUNTIME_DIR"),
+                xdg_runtime_dir.clone().into_os_string(),
+            ));
+            env.push((
+                OsString::from("XDG_DATA_HOME"),
+                xdg_data_home.clone().into_os_string(),
+            ));
+            let runtime_dir = xdg_runtime_dir.join(APP_DIR);
+            (
+                runtime_dir.join(SOCKET_FILE),
+                xdg_data_home.join(APP_DIR),
+                runtime_dir,
+                Some(xdg_runtime_dir),
+                Some(xdg_data_home),
+            )
+        }
+        DaemonPaths::EnvOverrides => {
+            let socket = tmp.join(SOCKET_FILE);
+            let data_dir = tmp.join("data");
+            let xdg_runtime_dir = tmp.join("xdg").join("runtime");
+            let xdg_data_home = tmp.join("xdg").join("data");
+            env.push((OsString::from(SOCKET_ENV), socket.clone().into_os_string()));
+            env.push((
+                OsString::from(DATA_DIR_ENV),
+                data_dir.clone().into_os_string(),
+            ));
+            env.push((
+                OsString::from("XDG_RUNTIME_DIR"),
+                xdg_runtime_dir.clone().into_os_string(),
+            ));
+            env.push((
+                OsString::from("XDG_DATA_HOME"),
+                xdg_data_home.clone().into_os_string(),
+            ));
+            let runtime_dir = socket
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| tmp.to_path_buf());
+            (
+                socket,
+                data_dir,
+                runtime_dir,
+                Some(xdg_runtime_dir),
+                Some(xdg_data_home),
+            )
+        }
+        DaemonPaths::Explicit { socket, data_dir } => {
+            args.push("--socket".into());
+            args.push(socket.clone().into_os_string());
+            args.push("--data-dir".into());
+            args.push(data_dir.clone().into_os_string());
+            let runtime_dir = socket
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| tmp.to_path_buf());
+            (socket, data_dir, runtime_dir, None, None)
+        }
+    };
+
+    for (key, value) in extra_env {
+        if let Some(slot) = env
+            .iter_mut()
+            .find(|(existing, _)| existing.as_os_str() == key.as_os_str())
+        {
+            slot.1 = value.clone();
+        } else {
+            env.push((key.clone(), value.clone()));
+        }
+    }
+
+    SpawnLayout {
+        socket,
+        data_dir,
+        runtime_dir,
+        xdg_runtime_dir,
+        xdg_data_home,
+        env,
+        args,
+    }
 }
 
 impl TestDaemon {
@@ -243,17 +452,27 @@ impl TestDaemon {
         Self::spawn_with(TestDaemonConfig::default()).await
     }
 
-    /// Spawns `tessikd` with explicit binary overrides.
+    /// Spawns `tessikd` with the given configuration and waits until it serves
+    /// `contract.version`.
     ///
-    /// The daemon runs in a fresh temp directory with its socket at
-    /// `<tmp>/tessikd.sock` and its data at `<tmp>/data`; stdout and stderr are
-    /// captured to separate log files in that directory.
+    /// The daemon always runs in a fresh temp directory, and its environment is
+    /// cleared so only the variables implied by [`TestDaemonConfig::paths`] plus
+    /// [`TestDaemonConfig::env`] reach it. Where the socket and data directory
+    /// land depends on the path mode; stdout and stderr are captured to separate
+    /// log files in the temp directory.
     pub async fn spawn_with(config: TestDaemonConfig) -> Result<Self, TestkitError> {
         let binary = binary_or_override(DAEMON_BINARY, config.daemon_binary.as_deref())?;
 
         let tempdir = TempDir::new()?;
-        let socket = tempdir.path().join("tessikd.sock");
-        let data_dir = tempdir.path().join("data");
+        let SpawnLayout {
+            socket,
+            data_dir,
+            runtime_dir,
+            xdg_runtime_dir,
+            xdg_data_home,
+            env,
+            args,
+        } = resolve_layout(config.paths, tempdir.path(), &config.env);
         let stdout_path = tempdir.path().join("tessikd.stdout.log");
         let stderr_path = tempdir.path().join("tessikd.stderr.log");
 
@@ -266,19 +485,21 @@ impl TestDaemon {
             .append(true)
             .open(&stderr_path)?;
 
-        let mut child = std::process::Command::new(&binary)
-            .arg("--socket")
-            .arg(&socket)
-            .arg("--data-dir")
-            .arg(&data_dir)
+        let mut command = std::process::Command::new(&binary);
+        command
+            .args(&args)
+            .env_clear()
             .stdin(Stdio::null())
             .stdout(Stdio::from(stdout_file))
-            .stderr(Stdio::from(stderr_file))
-            .spawn()
-            .map_err(|source| TestkitError::Spawn {
-                name: DAEMON_BINARY.to_owned(),
-                source,
-            })?;
+            .stderr(Stdio::from(stderr_file));
+        for (key, value) in &env {
+            command.env(key, value);
+        }
+
+        let mut child = command.spawn().map_err(|source| TestkitError::Spawn {
+            name: DAEMON_BINARY.to_owned(),
+            source,
+        })?;
 
         let pid = child.id();
         let started = Instant::now();
@@ -325,6 +546,10 @@ impl TestDaemon {
                         pid,
                         socket,
                         data_dir,
+                        runtime_dir,
+                        xdg_runtime_dir,
+                        xdg_data_home,
+                        env,
                         stdout_path,
                         stderr_path,
                         cli_binary: config.cli_binary,
@@ -352,6 +577,21 @@ impl TestDaemon {
     /// Path of the daemon's data directory.
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    /// Directory the socket lives in and that the daemon owns at runtime.
+    pub fn runtime_dir(&self) -> &Path {
+        &self.runtime_dir
+    }
+
+    /// The `XDG_RUNTIME_DIR` the daemon was given, when the mode sets one.
+    pub fn xdg_runtime_dir(&self) -> Option<&Path> {
+        self.xdg_runtime_dir.as_deref()
+    }
+
+    /// The `XDG_DATA_HOME` the daemon was given, when the mode sets one.
+    pub fn xdg_data_home(&self) -> Option<&Path> {
+        self.xdg_data_home.as_deref()
     }
 
     /// Process id of the running daemon.
@@ -383,6 +623,21 @@ impl TestDaemon {
         Ok(TestCommand::from_path(binary)
             .arg("--socket")
             .arg(&self.socket))
+    }
+
+    /// Builds the `tessik` CLI command with the daemon's child-only environment
+    /// and NO socket argument.
+    ///
+    /// [`TestCommand::output`] clears the environment, so every stored pair is
+    /// re-applied here. Callers append the subcommand, for example
+    /// `.arg("version")`.
+    pub fn cli_with_env(&self) -> Result<TestCommand, TestkitError> {
+        let binary = binary_or_override(CLI_BINARY, self.cli_binary.as_deref())?;
+        let mut command = TestCommand::from_path(binary);
+        for (key, value) in &self.env {
+            command = command.env(key, value);
+        }
+        Ok(command)
     }
 
     /// Stops the daemon with SIGTERM and verifies a clean exit and socket removal.

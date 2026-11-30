@@ -4,6 +4,7 @@
 //! helpers are exercised exactly the way downstream black-box tests use them.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use tessik_testkit::{
     TestCommand, TestDaemon, TestDaemonConfig, TestkitError, binary, binary_or_override,
@@ -89,7 +90,7 @@ async fn cli_runner_runs_tessik_against_the_spawned_daemon() {
 async fn spawn_with_missing_daemon_binary_override_reports_missing_binary() {
     let error = TestDaemon::spawn_with(TestDaemonConfig {
         daemon_binary: Some(PathBuf::from("/nonexistent/tessikd")),
-        cli_binary: None,
+        ..TestDaemonConfig::default()
     })
     .await
     .expect_err("nonexistent daemon override should fail");
@@ -101,4 +102,44 @@ async fn spawn_with_missing_daemon_binary_override_reports_missing_binary() {
         }
         other => panic!("expected MissingBinary, got {other:?}"),
     }
+}
+
+#[test]
+fn output_within_returns_output_for_a_fast_process() {
+    let output = TestCommand::from_path("/bin/sh")
+        .arg("-c")
+        .arg("printf hello")
+        .output_within(Duration::from_secs(5))
+        .expect("a fast process should finish within the budget");
+
+    assert!(
+        output.status.success(),
+        "sh exited with {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"hello");
+}
+
+#[test]
+fn output_within_reports_timeout_for_a_hung_process() {
+    let started = std::time::Instant::now();
+    let error = TestCommand::from_path("/bin/sh")
+        .arg("-c")
+        .arg("sleep 5")
+        .output_within(Duration::from_millis(100))
+        .expect_err("a hung process should hit the timeout");
+
+    match error {
+        TestkitError::CommandTimeout { program, timeout } => {
+            assert_eq!(program, "/bin/sh");
+            assert_eq!(timeout, Duration::from_millis(100));
+        }
+        other => panic!("expected CommandTimeout, got {other:?}"),
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the call should return promptly, took {:?}",
+        started.elapsed()
+    );
 }
