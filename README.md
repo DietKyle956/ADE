@@ -1,5 +1,7 @@
 # ADE
 
+[![CI](https://github.com/DietKyle956/ADE/actions/workflows/ci.yml/badge.svg?branch=working)](https://github.com/DietKyle956/ADE/actions/workflows/ci.yml)
+
 Agentic Development Environment: execution and verification infrastructure for
 autonomous software development. ADE is not another coding agent, IDE, or
 orchestration framework.
