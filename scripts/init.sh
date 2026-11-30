@@ -128,8 +128,8 @@ else
   say "==> install: skipped (--no-install)"
 fi
 
-run_step "check" "$CHECK_CMD"
 run_step "build" "$BUILD_CMD"
+run_step "check" "$CHECK_CMD"
 
 if command -v codegraph >/dev/null 2>&1 && [ -d ".codegraph" ]; then
   say "==> codegraph sync"

@@ -1,0 +1,18 @@
+[package]
+name = "tessik"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "tessik"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tessik"
+path = "src/main.rs"
+
+[dependencies]
+tessik-protocol.workspace = true
+tokio.workspace = true
+clap.workspace = true
+thiserror.workspace = true

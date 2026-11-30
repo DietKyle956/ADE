@@ -1,0 +1,12 @@
+[package]
+name = "tessik-testkit"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+tessik-protocol.workspace = true
+tokio.workspace = true
+tempfile.workspace = true
+libc.workspace = true
+thiserror.workspace = true
