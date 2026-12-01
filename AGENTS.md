@@ -102,7 +102,11 @@ ADE-<n>-<slug>        one branch per Curved issue
   `#[ignore = "requires container runtime"]`. A plain
   `cargo test --workspace --all-targets` skips them; CI's Docker job runs
   `cargo test --workspace --all-targets -- --ignored container_`, and the
-  `container_` name prefix is its filter. Nothing in F1 is container-marked yet.
+  `container_` name prefix is its filter. The first `container_`-prefixed
+  ignored test lives in `crates/tessik-daemon/tests/session_container.rs`; it
+  exercises Session provisioning and teardown plus the setup-cache
+  real-runtime skip and rerun, and CI's Docker job selects it through that
+  filter.
 - `crates/` is the source tree, one directory per workspace member. Generated
   output goes to `target/`, which is gitignored.
 

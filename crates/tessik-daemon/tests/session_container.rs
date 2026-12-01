@@ -1,28 +1,34 @@
-//! Real-container test for session provisioning and teardown.
+//! Real-container test for session provisioning, teardown, and setup caching.
 //!
-//! Marked `#[ignore]` because it needs a live Podman or Docker: the ordinary
-//! workspace test run skips it, and CI's Docker job runs it with
-//! `cargo test --workspace --all-targets -- --ignored container_`.
+//! Three Sessions run against one daemon and one Workspace: the first runs the
+//! setup command, the second (same lockfile) skips it, and the third (changed
+//! lockfile) runs it again. Marked `#[ignore]` because it needs a live Podman
+//! or Docker: the ordinary workspace test run skips it, and CI's Docker job
+//! runs it with `cargo test --workspace --all-targets -- --ignored container_`.
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use tessik_daemon::runtime::SESSION_LABEL;
+use tessik_daemon::runtime::{SESSION_LABEL, WORKSPACE_LABEL};
 use tessik_protocol::{
-    Client, LOG_TAIL_LIMIT, Method, Outcome, ServiceRole, ServiceState, SessionCreateParams,
-    SessionData, SessionEndParams, SessionId, SessionState,
+    Client, LOG_TAIL_LIMIT, Method, Outcome, ServiceRole, ServiceState, ServiceStatus,
+    SessionCreateParams, SessionData, SessionEndParams, SessionId, SessionState,
 };
 use tessik_testkit::{DaemonPaths, TestDaemon, TestDaemonConfig, Workspace};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 /// Fixture Workspace: only the pinned `APP_IMAGE` runs the app Service.
+///
+/// Setup prints a marker into the captured app log and appends a line to a
+/// file inside the Workspace, so the test can tell a real run from a skip.
 const WORKSPACE_CONFIG: &str = r#"app_url = "http://127.0.0.1:3000"
 
 [setup]
-command = ["sh", "-c", "echo tessik-setup-ran"]
+command = ["sh", "-c", "echo tessik-setup-ran; echo ran >> /workspace/setup-runs.txt"]
+lockfiles = ["package-lock.json"]
 cache_dirs = ["/workspace/cache"]
 
 [[services]]
@@ -33,17 +39,40 @@ ports = [3000]
 readiness = { tcp_port = 3000 }
 "#;
 
+/// Line setup appends to its run counter inside the Workspace.
+const SETUP_RUNS_FILE: &str = "setup-runs.txt";
+/// Marker setup writes to the app log; a skipped setup leaves it out.
+const SETUP_MARKER: &str = "tessik-setup-ran";
+/// Service whose captured log holds the setup output.
+const APP_SERVICE: &str = "web";
+/// Lockfile the setup cache key hashes.
+const LOCKFILE: &str = "package-lock.json";
+/// Lockfile contents for the first and second Session.
+const LOCKFILE_CONTENTS: &str = "{\"lockfileVersion\":3}\n";
+/// Lockfile contents that must invalidate the cached setup result.
+const LOCKFILE_CONTENTS_CHANGED: &str = "{\"lockfileVersion\":3,\"packages\":{}}\n";
+
 #[tokio::test]
 #[ignore = "requires container runtime"]
-async fn container_session_reaches_ready_and_end_leaves_no_labelled_resources() {
+async fn container_setup_cache_skips_unchanged_lockfiles_and_reruns_after_change() {
     let workspace = Workspace::new().expect("create fixture Workspace");
     workspace
         .write("tessik.toml", WORKSPACE_CONFIG)
         .expect("write tessik.toml");
+    workspace
+        .write(LOCKFILE, LOCKFILE_CONTENTS)
+        .expect("write package-lock.json");
+    allow_container_writes(&workspace);
     let workspace_path = workspace
         .path()
         .to_str()
         .expect("Workspace path is UTF-8")
+        .to_owned();
+    // The daemon keys the cache by the canonical path, so cleanup must too.
+    let canonical_workspace = std::fs::canonicalize(workspace.path())
+        .expect("canonicalize the fixture Workspace")
+        .to_str()
+        .expect("canonical Workspace path is UTF-8")
         .to_owned();
 
     // The testkit clears the child environment; runtime detection needs PATH.
@@ -62,9 +91,118 @@ async fn container_session_reaches_ready_and_end_leaves_no_labelled_resources() 
     let client = Client::connect(daemon.socket_path())
         .await
         .expect("connect typed client");
+    let engine = resolve_engine();
 
+    let runs_file = workspace.path().join(SETUP_RUNS_FILE);
+
+    // Session 1: a cold cache runs setup and records the result.
+    let first = create_ready_session(&client, &workspace_path).await;
+    assert_eq!(first.workspace.as_deref(), Some(workspace_path.as_str()));
+    let first_app = assert_ready_app(&first);
+    assert!(
+        !first_app.log_tail.is_empty(),
+        "ready Service reports an empty log tail"
+    );
+    assert!(
+        first_app.log_tail.len() <= LOG_TAIL_LIMIT,
+        "log tail is {} bytes, above the {LOG_TAIL_LIMIT}-byte limit",
+        first_app.log_tail.len()
+    );
+    let first_endpoint = first_app
+        .endpoint
+        .as_deref()
+        .expect("a ready published Service reports its endpoint")
+        .to_owned();
+    let body = http_get_body(&first_endpoint).await;
+    assert!(
+        body.contains("ok"),
+        "fixture app did not answer `ok` at {first_endpoint}: {body:?}"
+    );
+    let first_log = session_log_path(&daemon, first.session_id);
+    let log = wait_for_log(&first_log, SETUP_MARKER).await;
+    assert!(
+        log.contains(SETUP_MARKER),
+        "setup output missing from {}: {log:?}",
+        first_log.display()
+    );
+    assert_eq!(
+        count_lines(&runs_file),
+        1,
+        "setup should have run exactly once on a cold cache; {}",
+        runs_file.display()
+    );
+    end_session(&client, first.session_id).await;
+    assert_no_labelled_resources(&engine, first.session_id);
+
+    // Session 2: the unchanged lockfile hits the cache, so setup is skipped.
+    let second = create_ready_session(&client, &workspace_path).await;
+    assert_ready_app(&second);
+    assert_eq!(
+        count_lines(&runs_file),
+        1,
+        "a cached setup must not run again; {}",
+        runs_file.display()
+    );
+    let second_log = read_session_log(&session_log_path(&daemon, second.session_id));
+    assert!(
+        !second_log.contains(SETUP_MARKER),
+        "cached Session's log holds setup output: {second_log:?}"
+    );
+    end_session(&client, second.session_id).await;
+
+    // Session 3: the changed lockfile changes the key, so setup runs again.
+    workspace
+        .write(LOCKFILE, LOCKFILE_CONTENTS_CHANGED)
+        .expect("rewrite package-lock.json");
+    let third = create_ready_session(&client, &workspace_path).await;
+    assert_ready_app(&third);
+    let third_log = session_log_path(&daemon, third.session_id);
+    let log = wait_for_log(&third_log, SETUP_MARKER).await;
+    assert!(
+        log.contains(SETUP_MARKER),
+        "setup did not rerun after the lockfile changed; {}: {log:?}",
+        third_log.display()
+    );
+    assert_eq!(
+        count_lines(&runs_file),
+        2,
+        "setup should have run a second time; {}",
+        runs_file.display()
+    );
+    end_session(&client, third.session_id).await;
+
+    // Cache volumes outlive Sessions by design, so the test owns their removal.
+    remove_workspace_cache_volumes(&engine, &canonical_workspace);
+
+    client.close().await;
+    daemon.shutdown().await.expect("shut tessikd down");
+}
+
+/// Lets the container's unprivileged user write inside the fixture Workspace.
+///
+/// The app image runs as a non-root user while the temp directory is owned by
+/// the test's user with `0700`, so the setup command's write would be denied.
+/// Only the Workspace root needs to be writable: the setup command creates its
+/// run counter there, and every other fixture file is world-readable.
+#[cfg(unix)]
+fn allow_container_writes(workspace: &Workspace) {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::set_permissions(workspace.path(), std::fs::Permissions::from_mode(0o777))
+        .expect("make the fixture Workspace writable by the container user");
+}
+
+/// Container tests only run on Unix hosts; elsewhere this is a no-op.
+#[cfg(not(unix))]
+fn allow_container_writes(_workspace: &Workspace) {}
+
+/// Creates one Session and requires it to reach `ready`.
+///
+/// A failed create or a Session that does not become ready fails loudly with
+/// the wire error or the per-Service state that explains why.
+async fn create_ready_session(client: &Client, workspace: &str) -> SessionData {
     let params = serde_json::to_value(SessionCreateParams {
-        workspace: workspace_path.clone(),
+        workspace: workspace.to_owned(),
         name: None,
     })
     .expect("serialize session.create params");
@@ -78,56 +216,21 @@ async fn container_session_reaches_ready_and_end_leaves_no_labelled_resources() 
             error.code, error.message, error.data
         )
     });
-
-    assert_eq!(session.state, SessionState::Ready);
-    assert_eq!(session.workspace.as_deref(), Some(workspace_path.as_str()));
-
-    let web = session
-        .services
-        .iter()
-        .find(|service| service.name == "web")
-        .expect("session result carries the web Service");
-    assert_eq!(web.role, ServiceRole::App);
-    assert_eq!(web.state, ServiceState::Ready);
-    let endpoint = web
-        .endpoint
-        .as_deref()
-        .expect("a ready published Service reports its endpoint");
-    assert!(!endpoint.is_empty(), "Service endpoint is empty");
-    assert!(
-        !web.log_tail.is_empty(),
-        "ready Service reports an empty log tail"
+    assert_eq!(
+        session.state,
+        SessionState::Ready,
+        "session.create did not reach ready: {:?}",
+        session.services
     );
-    assert!(
-        web.log_tail.len() <= LOG_TAIL_LIMIT,
-        "log tail is {} bytes, above the {LOG_TAIL_LIMIT}-byte limit",
-        web.log_tail.len()
-    );
+    session
+}
 
-    let body = http_get_body(endpoint).await;
-    assert!(
-        body.contains("ok"),
-        "fixture app did not answer `ok` at {endpoint}: {body:?}"
-    );
-
-    let session_id = session.session_id;
-    let log_path = daemon
-        .data_dir()
-        .join("sessions")
-        .join(session_id.to_string())
-        .join("logs")
-        .join("web.log");
-    let log = wait_for_log(&log_path, "tessik-setup-ran").await;
-    assert!(
-        log.contains("tessik-setup-ran"),
-        "setup output missing from {}: {log:?}",
-        log_path.display()
-    );
-
-    let end_params = serde_json::to_value(SessionEndParams { session_id })
+/// Ends one Session and requires the daemon to report it ended.
+async fn end_session(client: &Client, session_id: SessionId) {
+    let params = serde_json::to_value(SessionEndParams { session_id })
         .expect("serialize session.end params");
     let ended: Outcome<SessionData> = client
-        .request(Method::SessionEnd, end_params)
+        .request(Method::SessionEnd, params)
         .await
         .expect("session.end response");
     let ended = ended
@@ -135,12 +238,89 @@ async fn container_session_reaches_ready_and_end_leaves_no_labelled_resources() 
         .unwrap_or_else(|error| panic!("session.end failed: {}: {}", error.code, error.message));
     assert_eq!(ended.state, SessionState::Ended);
     assert_eq!(ended.session_id, session_id);
+}
 
-    let engine = resolve_engine();
-    assert_no_labelled_resources(&engine, session_id);
+/// Asserts the Session's app Service is ready and returns it.
+///
+/// The log tail is only required where setup ran: a Session that skips setup
+/// serves a silent app, which legitimately reports an empty tail.
+fn assert_ready_app(session: &SessionData) -> &ServiceStatus {
+    let web = session
+        .services
+        .iter()
+        .find(|service| service.name == APP_SERVICE)
+        .unwrap_or_else(|| panic!("session result carries no `{APP_SERVICE}` Service"));
+    assert_eq!(web.role, ServiceRole::App);
+    assert_eq!(web.state, ServiceState::Ready);
+    let endpoint = web
+        .endpoint
+        .as_deref()
+        .expect("a ready published Service reports its endpoint");
+    assert!(!endpoint.is_empty(), "Service endpoint is empty");
+    web
+}
 
-    client.close().await;
-    daemon.shutdown().await.expect("shut tessikd down");
+/// Returns the captured log path of the app Service for `session_id`.
+fn session_log_path(daemon: &TestDaemon, session_id: SessionId) -> PathBuf {
+    daemon
+        .data_dir()
+        .join("sessions")
+        .join(session_id.to_string())
+        .join("logs")
+        .join(format!("{APP_SERVICE}.log"))
+}
+
+/// Reads a session log, treating an absent file as empty.
+fn read_session_log(path: &Path) -> String {
+    match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => panic!("cannot read session log {}: {error}", path.display()),
+    }
+}
+
+/// Counts the lines of `path`, failing loudly when it is missing.
+fn count_lines(path: &Path) -> usize {
+    let contents = std::fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+    contents.lines().count()
+}
+
+/// Removes every cache volume labelled with `workspace`.
+///
+/// The daemon keeps setup-cache volumes across Sessions, so no `session.end`
+/// removes them; leaving them behind would leak state between test runs.
+fn remove_workspace_cache_volumes(engine: &str, workspace: &str) {
+    let filter = format!("label={WORKSPACE_LABEL}={workspace}");
+    let output = Command::new(engine)
+        .args(["volume", "ls", "-q", "--filter"])
+        .arg(&filter)
+        .output()
+        .unwrap_or_else(|error| panic!("failed to run `{engine} volume ls`: {error}"));
+    assert!(
+        output.status.success(),
+        "`{engine} volume ls {filter}` failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let listing = String::from_utf8_lossy(&output.stdout);
+    let names: Vec<&str> = listing
+        .lines()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect();
+
+    for name in names {
+        let output = Command::new(engine)
+            .args(["volume", "rm"])
+            .arg(name)
+            .output()
+            .unwrap_or_else(|error| panic!("failed to run `{engine} volume rm {name}`: {error}"));
+        assert!(
+            output.status.success(),
+            "`{engine} volume rm {name}` failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 /// Turns a Service endpoint into the `host:port` [`TcpStream`] expects.

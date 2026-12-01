@@ -188,6 +188,35 @@ impl Runtime {
         self.remove("volume remove", &args).await
     }
 
+    /// Reports whether a named volume exists.
+    ///
+    /// An absent volume is data, not a failure: a nonzero exit whose stderr
+    /// reports the volume missing yields `false`, while any other nonzero exit
+    /// stays a command error.
+    pub async fn volume_exists(&self, name: &str) -> Result<bool, RuntimeError> {
+        const OPERATION: &str = "volume inspect";
+        let args = vec!["volume".to_owned(), "inspect".to_owned(), name.to_owned()];
+        let output = command::unchecked(
+            OPERATION,
+            &self.binary,
+            &args,
+            &self.extra_env,
+            self.command_deadline,
+        )
+        .await?;
+        if output.exit_code == Some(0) {
+            Ok(true)
+        } else if is_missing(&output.stderr) {
+            Ok(false)
+        } else {
+            Err(RuntimeError::command(
+                OPERATION,
+                output.exit_code,
+                &output.stderr,
+            ))
+        }
+    }
+
     /// Creates one container from `spec`.
     pub async fn create_container(&self, spec: &ContainerSpec) -> Result<(), RuntimeError> {
         let mut args = vec!["create".to_owned(), "--name".to_owned(), spec.name.clone()];

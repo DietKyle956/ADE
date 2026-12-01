@@ -368,6 +368,62 @@ async fn network_and_volume_create_include_the_managed_label() {
     );
 }
 
+#[tokio::test]
+async fn volume_exists_tracks_create_and_remove() {
+    let fake = FakeRuntime::new().expect("fake runtime should initialize");
+    let runtime = override_runtime(&fake).await;
+    let labels = Labels::new();
+
+    assert!(
+        !runtime
+            .volume_exists("cache")
+            .await
+            .expect("inspecting an absent volume is data, not an error"),
+        "a never-created volume should not exist"
+    );
+
+    runtime
+        .create_volume("cache", &labels)
+        .await
+        .expect("volume create should succeed");
+    assert!(
+        runtime
+            .volume_exists("cache")
+            .await
+            .expect("inspecting a created volume should succeed"),
+        "a created volume should exist"
+    );
+
+    runtime
+        .remove_volume("cache")
+        .await
+        .expect("volume remove should succeed");
+    assert!(
+        !runtime
+            .volume_exists("cache")
+            .await
+            .expect("inspecting a removed volume is data, not an error"),
+        "a removed volume should not exist"
+    );
+
+    assert_eq!(
+        trace(&fake),
+        vec![
+            argv(&["volume", "inspect", "cache"]),
+            argv(&[
+                "volume",
+                "create",
+                "--label",
+                "dev.tessik.managed=true",
+                "cache",
+            ]),
+            argv(&["volume", "inspect", "cache"]),
+            argv(&["volume", "rm", "cache"]),
+            argv(&["volume", "inspect", "cache"]),
+        ]
+    );
+}
+
 /// A minimal spec with the given published ports.
 fn simple_spec(name: &str, ports: Vec<u16>) -> ContainerSpec {
     ContainerSpec {

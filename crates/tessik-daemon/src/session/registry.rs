@@ -13,16 +13,17 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use tessik_protocol::{ServiceStatus, SessionId};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
-/// Runtime resources a Session created, recorded as each one appears.
+/// Session-scoped runtime resources a Session created, recorded as each one
+/// appears.
 ///
 /// Teardown walks this record so it only ever removes resources belonging to
-/// one Session, in the reverse of the order they were created.
+/// one Session, in the reverse of the order they were created. Cache volumes
+/// are workspace-scoped and outlive Sessions by design, so they are never
+/// recorded here.
 #[derive(Debug, Default)]
 pub(crate) struct Resources {
     /// The Session's private network, once created.
     pub(crate) network: Option<String>,
-    /// Cache volumes, in creation order.
-    pub(crate) volumes: Vec<String>,
     /// Service containers, in creation order.
     pub(crate) containers: Vec<String>,
 }
