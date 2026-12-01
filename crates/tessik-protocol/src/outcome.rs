@@ -28,6 +28,12 @@ pub const PROVISION_FAILED: &str = "provision_failed";
 /// Stable tool error code for a Session whose setup command failed.
 pub const SETUP_FAILED: &str = "setup_failed";
 
+/// Stable tool error code for a Tool call whose arguments fail validation.
+pub const INVALID_ARGUMENTS: &str = "invalid_arguments";
+
+/// Stable tool error code for an `exec` command that could not run or finish.
+pub const EXEC_FAILED: &str = "exec_failed";
+
 /// A domain failure carried by the `error` envelope.
 ///
 /// The code is a stable string rather than an enum so a client built against
