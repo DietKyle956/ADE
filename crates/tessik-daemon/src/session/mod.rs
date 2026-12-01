@@ -11,11 +11,14 @@
 //! `.await`; each Session carries its own asynchronous lifecycle lock, which
 //! serializes provisioning against teardown.
 
+mod cache;
 mod logs;
 mod provision;
 mod readiness;
 mod registry;
 mod teardown;
+
+pub use cache::CACHE_KEY_LABEL;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
