@@ -18,13 +18,41 @@ fn decode_workspace_config(source: &str) -> Result<WorkspaceConfig, ConfigError>
     let deserializer = toml::de::Deserializer::new(source);
     serde_path_to_error::deserialize::<_, WorkspaceConfig>(deserializer).map_err(|error| {
         let path = error.path().to_string();
-        let field = if path.is_empty() || path == "." {
-            CONFIG_FILE.to_owned()
-        } else {
-            path
-        };
-        ConfigError::new(field, error.into_inner().to_string().trim().to_owned())
+        let detail = error.into_inner().to_string().trim().to_owned();
+        ConfigError::new(decode_error_field(&path, &detail), detail)
     })
+}
+
+/// Locates a decode failure, combining the serde path with a missing key.
+///
+/// Missing required keys are reported by serde as a `missing field` message,
+/// not as a path that names the key. A missing root-level key has an empty
+/// path (`""` or `"."`), so the key names the field on its own; elsewhere the
+/// key is appended to the path (`setup` plus `command` becomes
+/// `setup.command`). An error with neither a path nor a missing key belongs to
+/// the config file itself.
+fn decode_error_field(path: &str, message: &str) -> String {
+    let path = if path.is_empty() || path == "." {
+        None
+    } else {
+        Some(path)
+    };
+
+    match (path, missing_field_name(message)) {
+        (Some(path), Some(name)) => format!("{path}.{name}"),
+        (Some(path), None) => path.to_owned(),
+        (None, Some(name)) => name.to_owned(),
+        (None, None) => CONFIG_FILE.to_owned(),
+    }
+}
+
+/// Returns the key named by a serde `missing field` message, if it is one.
+fn missing_field_name(message: &str) -> Option<&str> {
+    let marker = "missing field `";
+    let start = message.find(marker)? + marker.len();
+    let rest = &message[start..];
+    let end = rest.find('`')?;
+    Some(&rest[..end])
 }
 
 /// Loads and validates `<workspace>/tessik.toml`.
@@ -103,36 +131,7 @@ mod tests {
     use super::*;
     use crate::config::{APP_IMAGE, Health, Readiness, ServiceRole, WORKSPACE_MOUNT};
 
-    /// A complete configuration accepted by the typed model.
-    const CANONICAL_CONFIG: &str = r#"
-app_url = "http://localhost:3000"
-
-[setup]
-command = ["npm", "ci"]
-lockfiles = ["package-lock.json"]
-cache_dirs = ["node_modules"]
-
-[[services]]
-name = "web"
-role = "app"
-command = ["npm", "run", "dev"]
-ports = [3000]
-env = { NODE_ENV = "development" }
-depends_on = ["db"]
-readiness = { http_path = "/" }
-health = { interval_seconds = 10, http_path = "/healthz" }
-
-[[services]]
-name = "db"
-role = "backing"
-image = "postgres:16"
-command = ["postgres", "-c", "listen_addresses=*"]
-ports = [5432]
-env = { POSTGRES_PASSWORD = "dev" }
-readiness = { tcp_port = 5432 }
-"#;
-
-    /// A configuration that satisfies validation as well as decoding.
+    /// A configuration that satisfies decoding and validation.
     const VALID_CONFIG: &str = r#"
 app_url = "http://localhost:3000"
 
@@ -233,7 +232,7 @@ readiness = { tcp_port = 5432 }
 
     #[test]
     fn unknown_top_level_field_is_rejected() {
-        let source = format!("egress = \"open\"\n{CANONICAL_CONFIG}");
+        let source = format!("egress = \"open\"\n{VALID_CONFIG}");
 
         let error = parse_workspace_config(&source).expect_err("unknown field must be rejected");
 
@@ -242,7 +241,7 @@ readiness = { tcp_port = 5432 }
 
     #[test]
     fn unknown_top_level_section_is_rejected() {
-        let source = format!("{CANONICAL_CONFIG}\n[policy]\nmode = \"strict\"\n");
+        let source = format!("{VALID_CONFIG}\n[policy]\nmode = \"strict\"\n");
 
         let error = parse_workspace_config(&source).expect_err("unknown section must be rejected");
 
@@ -251,7 +250,7 @@ readiness = { tcp_port = 5432 }
 
     #[test]
     fn unknown_service_field_is_rejected() {
-        let source = CANONICAL_CONFIG.replace("name = \"web\"", "name = \"web\"\ngpu = true");
+        let source = VALID_CONFIG.replace("name = \"web\"", "name = \"web\"\ngpu = true");
 
         let error = parse_workspace_config(&source).expect_err("unknown field must be rejected");
 
@@ -260,7 +259,7 @@ readiness = { tcp_port = 5432 }
 
     #[test]
     fn unknown_service_role_is_rejected() {
-        let source = CANONICAL_CONFIG.replace("role = \"app\"", "role = \"sidecar\"");
+        let source = VALID_CONFIG.replace("role = \"app\"", "role = \"sidecar\"");
 
         let error = parse_workspace_config(&source).expect_err("unknown role must be rejected");
 
@@ -268,14 +267,121 @@ readiness = { tcp_port = 5432 }
     }
 
     #[test]
-    fn decode_parses_the_canonical_configuration() {
-        let config = decode_workspace_config(CANONICAL_CONFIG).expect("canonical config decodes");
+    fn unknown_setup_field_is_rejected() {
+        let source = VALID_CONFIG.replace(
+            "lockfiles = [\"package-lock.json\"]",
+            "lockfiles = [\"package-lock.json\"]\ngpu = 1",
+        );
+
+        let error = parse_workspace_config(&source).expect_err("unknown field must be rejected");
+
+        assert_eq!(error.field(), "setup.gpu");
+    }
+
+    #[test]
+    fn unknown_readiness_field_is_rejected() {
+        let source = VALID_CONFIG.replace(
+            "readiness = { http_path = \"/\" }",
+            "readiness = { http_path = \"/\", gpu = 1 }",
+        );
+
+        let error = parse_workspace_config(&source).expect_err("unknown field must be rejected");
+
+        assert_eq!(error.field(), "services[0].readiness.gpu");
+    }
+
+    #[test]
+    fn unknown_health_field_is_rejected() {
+        let source = VALID_CONFIG.replace(
+            "health = { interval_seconds = 10, http_path = \"/healthz\" }",
+            "health = { interval_seconds = 10, http_path = \"/healthz\", gpu = 1 }",
+        );
+
+        let error = parse_workspace_config(&source).expect_err("unknown field must be rejected");
+
+        assert_eq!(error.field(), "services[0].health.gpu");
+    }
+
+    #[test]
+    fn missing_setup_is_located_at_the_setup_field() {
+        let source = r#"
+app_url = "http://localhost:3000"
+
+[[services]]
+name = "web"
+role = "app"
+"#;
+
+        let error = parse_workspace_config(source).expect_err("missing setup must be rejected");
+
+        assert_eq!(error.field(), "setup");
+    }
+
+    #[test]
+    fn missing_setup_command_is_located_at_the_setup_command_field() {
+        let source = r#"
+app_url = "http://localhost:3000"
+
+[setup]
+lockfiles = ["package-lock.json"]
+
+[[services]]
+name = "web"
+role = "app"
+"#;
+
+        let error =
+            parse_workspace_config(source).expect_err("missing setup command must be rejected");
+
+        assert_eq!(error.field(), "setup.command");
+    }
+
+    #[test]
+    fn missing_app_url_is_located_at_the_app_url_field() {
+        let source = r#"
+[setup]
+command = ["npm", "ci"]
+
+[[services]]
+name = "web"
+role = "app"
+"#;
+
+        let error = parse_workspace_config(source).expect_err("missing app_url must be rejected");
+
+        assert_eq!(error.field(), "app_url");
+    }
+
+    #[test]
+    fn missing_service_name_is_located_at_the_service_name_field() {
+        let source = r#"
+app_url = "http://localhost:3000"
+
+[setup]
+command = ["npm", "ci"]
+
+[[services]]
+role = "app"
+"#;
+
+        let error =
+            parse_workspace_config(source).expect_err("missing service name must be rejected");
+
+        assert_eq!(error.field(), "services[0].name");
+    }
+
+    #[test]
+    fn decode_parses_the_valid_configuration() {
+        let config = decode_workspace_config(VALID_CONFIG).expect("valid config decodes");
 
         assert_eq!(config.app_url, "http://localhost:3000");
         assert_eq!(config.setup.command, ["npm", "ci"]);
         assert_eq!(config.setup.working_dir, WORKSPACE_MOUNT);
         assert_eq!(config.setup.lockfiles, ["package-lock.json"]);
-        assert_eq!(config.setup.cache_dirs, ["node_modules"]);
+        assert_eq!(
+            config.setup.cache_dirs,
+            ["/workspace/node_modules", "/workspace/.next"]
+        );
 
         assert_eq!(config.services.len(), 2);
 
@@ -335,47 +441,11 @@ readiness = { tcp_port = 5432 }
 
         let config = load_workspace_config(temp.path()).expect("valid workspace loads");
 
-        assert_eq!(config.setup.command, ["npm", "ci"]);
-        assert_eq!(config.setup.working_dir, WORKSPACE_MOUNT);
-        assert_eq!(config.setup.lockfiles, ["package-lock.json"]);
-        assert_eq!(
-            config.setup.cache_dirs,
-            ["/workspace/node_modules", "/workspace/.next"]
-        );
-        assert_eq!(config.app_url, "http://localhost:3000");
+        // Decoding is covered by `decode_parses_the_valid_configuration`; here
+        // only the defaults that validation applies are asserted.
         assert_eq!(config.services.len(), 2);
-
-        let web = &config.services[0];
-        assert_eq!(web.name, "web");
-        assert_eq!(web.role, ServiceRole::App);
-        assert_eq!(web.image.as_deref(), Some(APP_IMAGE));
-        assert_eq!(web.command, ["npm", "run", "dev"]);
-        assert_eq!(web.ports, [3000]);
-        assert_eq!(
-            web.env.get("NODE_ENV").map(String::as_str),
-            Some("development")
-        );
-        assert_eq!(web.depends_on, ["db"]);
-        assert_eq!(
-            web.readiness,
-            Some(Readiness {
-                tcp_port: None,
-                http_path: Some("/".to_owned()),
-                log_pattern: None,
-            })
-        );
-        assert_eq!(
-            web.health,
-            Some(Health {
-                interval_seconds: 10,
-                http_path: Some("/healthz".to_owned()),
-            })
-        );
-
-        let db = &config.services[1];
-        assert_eq!(db.name, "db");
-        assert_eq!(db.role, ServiceRole::Backing);
-        assert_eq!(db.image.as_deref(), Some("postgres:16"));
+        assert_eq!(config.services[0].image.as_deref(), Some(APP_IMAGE));
+        assert_eq!(config.services[1].image.as_deref(), Some("postgres:16"));
     }
 
     #[test]

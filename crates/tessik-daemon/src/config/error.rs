@@ -6,8 +6,9 @@ use serde_json::json;
 
 /// A configuration failure, located at one field path.
 ///
-/// The path is dot-separated and names the offending key (for example
-/// `services.app.ports`); the detail is operator-facing prose describing the
+/// The path joins its segments with dots and addresses repeated entries by
+/// zero-based index in brackets (for example `services[0].ports`, or
+/// `setup.cache_dirs[1]`); the detail is operator-facing prose describing the
 /// rule that failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigError {
@@ -51,3 +52,24 @@ impl fmt::Display for ConfigError {
 }
 
 impl std::error::Error for ConfigError {}
+
+#[cfg(test)]
+mod tests {
+    use super::ConfigError;
+
+    #[test]
+    fn data_and_display_expose_the_indexed_field_and_detail() {
+        let error = ConfigError::new("services[0].ports", "service must declare a port");
+        assert_eq!(
+            error.data(),
+            serde_json::json!({
+                "field": "services[0].ports",
+                "detail": "service must declare a port",
+            })
+        );
+        assert_eq!(
+            error.to_string(),
+            "invalid workspace config at `services[0].ports`: service must declare a port"
+        );
+    }
+}

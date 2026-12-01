@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path};
 
-use url::Url;
+use url::{Host, Url};
 
 use crate::config::{
     APP_IMAGE, ConfigError, ServiceConfig, ServiceRole, Setup, WORKSPACE_MOUNT, WorkspaceConfig,
@@ -20,10 +20,10 @@ pub fn validate_workspace_config(
     validate_setup(&config.setup)?;
     validate_service_names(&config.services)?;
     let app_index = app_service_index(&config.services)?;
-    apply_images(&mut config.services)?;
+    validate_and_default_images(&mut config.services)?;
     validate_app_url(&config, app_index)?;
     validate_dependencies(&config.services)?;
-    validate_service_signals(&config.services)?;
+    validate_port_or_probe(&config.services)?;
     Ok(config)
 }
 
@@ -33,6 +33,13 @@ fn validate_setup(setup: &Setup) -> Result<(), ConfigError> {
         return Err(ConfigError::new(
             "setup.command",
             "setup command must not be empty",
+        ));
+    }
+
+    if !is_inside_workspace(&setup.working_dir) {
+        return Err(ConfigError::new(
+            "setup.working_dir",
+            "setup working directory must stay inside /workspace",
         ));
     }
 
@@ -46,7 +53,7 @@ fn validate_setup(setup: &Setup) -> Result<(), ConfigError> {
     }
 
     for (index, cache_dir) in setup.cache_dirs.iter().enumerate() {
-        if !is_cache_dir_inside_workspace(cache_dir) {
+        if !is_inside_workspace(cache_dir) {
             return Err(ConfigError::new(
                 format!("setup.cache_dirs[{index}]"),
                 "cache directory must stay inside /workspace",
@@ -70,7 +77,11 @@ fn is_relative_without_escape(path: &str) -> bool {
 }
 
 /// Reports whether `path` is an absolute path inside `/workspace`.
-fn is_cache_dir_inside_workspace(path: &str) -> bool {
+///
+/// The boundary check keeps `/workspace-other` and friends out, and a
+/// [`Component::ParentDir`] anywhere rejects lexical escapes such as
+/// `/workspace/../etc`.
+fn is_inside_workspace(path: &str) -> bool {
     let parsed = Path::new(path);
     let prefix = format!("{WORKSPACE_MOUNT}/");
     parsed.is_absolute()
@@ -124,7 +135,7 @@ fn app_service_index(services: &[ServiceConfig]) -> Result<usize, ConfigError> {
 }
 
 /// Defaults the app image and requires every backing service to name one.
-fn apply_images(services: &mut [ServiceConfig]) -> Result<(), ConfigError> {
+fn validate_and_default_images(services: &mut [ServiceConfig]) -> Result<(), ConfigError> {
     for (index, service) in services.iter_mut().enumerate() {
         match service.role {
             ServiceRole::App => match service.image.as_deref() {
@@ -138,7 +149,11 @@ fn apply_images(services: &mut [ServiceConfig]) -> Result<(), ConfigError> {
                 Some(_) => {}
             },
             ServiceRole::Backing => {
-                if matches!(service.image.as_deref(), None | Some("")) {
+                if service
+                    .image
+                    .as_deref()
+                    .is_none_or(|image| image.trim().is_empty())
+                {
                     return Err(ConfigError::new(
                         format!("services[{index}].image"),
                         "backing service must declare an image",
@@ -150,7 +165,8 @@ fn apply_images(services: &mut [ServiceConfig]) -> Result<(), ConfigError> {
     Ok(())
 }
 
-/// Checks that the app URL names a reachable host and a declared app port.
+/// Checks that the app URL names a loopback or declared-service host and a
+/// port declared by the app service.
 fn validate_app_url(config: &WorkspaceConfig, app_index: usize) -> Result<(), ConfigError> {
     let app = &config.services[app_index];
     let url = Url::parse(&config.app_url).map_err(|_| {
@@ -168,7 +184,7 @@ fn validate_app_url(config: &WorkspaceConfig, app_index: usize) -> Result<(), Co
         .host_str()
         .ok_or_else(|| ConfigError::new("app_url", "app URL must name a host"))?;
     let is_declared_service = config.services.iter().any(|service| service.name == host);
-    if !is_loopback_host(host) && !is_declared_service {
+    if !is_loopback_host(&url) && !is_declared_service {
         return Err(ConfigError::new(
             "app_url",
             format!("app URL host `{host}` is neither loopback nor a declared service"),
@@ -186,9 +202,16 @@ fn validate_app_url(config: &WorkspaceConfig, app_index: usize) -> Result<(), Co
     Ok(())
 }
 
-/// Reports whether `host` names the loopback interface.
-fn is_loopback_host(host: &str) -> bool {
-    matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]")
+/// Reports whether the URL's host is a loopback name or address.
+fn is_loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(domain)) => {
+            domain.eq_ignore_ascii_case("localhost") || domain.eq_ignore_ascii_case("localhost.")
+        }
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
 }
 
 /// Rejects unknown dependencies and dependency cycles.
@@ -300,9 +323,21 @@ fn depth_first(
     None
 }
 
-/// Requires every service to declare a port or a readiness probe.
-fn validate_service_signals(services: &[ServiceConfig]) -> Result<(), ConfigError> {
+/// Requires every service to declare a port or a configured readiness probe.
+///
+/// A probe present but empty is rejected here rather than counted as one.
+fn validate_port_or_probe(services: &[ServiceConfig]) -> Result<(), ConfigError> {
     for (index, service) in services.iter().enumerate() {
+        if let Some(readiness) = &service.readiness
+            && readiness.tcp_port.is_none()
+            && readiness.http_path.is_none()
+            && readiness.log_pattern.is_none()
+        {
+            return Err(ConfigError::new(
+                format!("services[{index}].readiness"),
+                "readiness probe must configure a tcp_port, http_path, or log_pattern",
+            ));
+        }
         if service.ports.is_empty() && service.readiness.is_none() {
             return Err(ConfigError::new(
                 format!("services[{index}].ports"),
@@ -619,6 +654,147 @@ mod tests {
         let validated =
             validate_workspace_config(config).expect("port 0 and duplicates are not rejected");
         assert_eq!(validated.services[0].ports, vec![3000, 3000, 0]);
+    }
+
+    #[test]
+    fn backing_service_with_whitespace_image_is_rejected() {
+        let mut config = valid_config();
+        config.services[1].image = Some("   ".to_owned());
+        let err = expect_error(config);
+        assert_eq!(err.field(), "services[1].image");
+        assert_eq!(err.detail(), "backing service must declare an image");
+    }
+
+    #[test]
+    fn empty_readiness_with_ports_is_rejected() {
+        let mut config = valid_config();
+        config.services[1].readiness = Some(Readiness {
+            tcp_port: None,
+            http_path: None,
+            log_pattern: None,
+        });
+        let err = expect_error(config);
+        assert_eq!(err.field(), "services[1].readiness");
+        assert_eq!(
+            err.detail(),
+            "readiness probe must configure a tcp_port, http_path, or log_pattern"
+        );
+    }
+
+    #[test]
+    fn empty_readiness_without_ports_is_rejected_at_readiness() {
+        let mut config = valid_config();
+        config.services = vec![db_service(), app_service()];
+        config.services[0].ports.clear();
+        config.services[0].readiness = Some(Readiness {
+            tcp_port: None,
+            http_path: None,
+            log_pattern: None,
+        });
+        let err = expect_error(config);
+        assert_eq!(err.field(), "services[0].readiness");
+        assert_eq!(
+            err.detail(),
+            "readiness probe must configure a tcp_port, http_path, or log_pattern"
+        );
+    }
+
+    #[test]
+    fn log_pattern_readiness_without_ports_is_accepted() {
+        let mut config = valid_config();
+        config.services[1].ports.clear();
+        config.services[1].readiness = Some(Readiness {
+            tcp_port: None,
+            http_path: None,
+            log_pattern: Some("listening".to_owned()),
+        });
+        let validated =
+            validate_workspace_config(config).expect("a configured probe satisfies the rule");
+        assert!(validated.services[1].ports.is_empty());
+        assert_eq!(
+            validated.services[1]
+                .readiness
+                .as_ref()
+                .and_then(|readiness| readiness.log_pattern.as_deref()),
+            Some("listening")
+        );
+    }
+
+    #[test]
+    fn relative_working_dir_is_rejected() {
+        let mut config = valid_config();
+        config.setup.working_dir = "app".to_owned();
+        let err = expect_error(config);
+        assert_eq!(err.field(), "setup.working_dir");
+        assert_eq!(
+            err.detail(),
+            "setup working directory must stay inside /workspace"
+        );
+    }
+
+    #[test]
+    fn escaping_working_dir_is_rejected() {
+        let mut config = valid_config();
+        config.setup.working_dir = "/workspace/../etc".to_owned();
+        let err = expect_error(config);
+        assert_eq!(err.field(), "setup.working_dir");
+        assert_eq!(
+            err.detail(),
+            "setup working directory must stay inside /workspace"
+        );
+
+        let mut config = valid_config();
+        config.setup.working_dir = "/tmp".to_owned();
+        let err = expect_error(config);
+        assert_eq!(err.field(), "setup.working_dir");
+        assert_eq!(
+            err.detail(),
+            "setup working directory must stay inside /workspace"
+        );
+    }
+
+    #[test]
+    fn workspace_working_dirs_are_accepted() {
+        let mut config = valid_config();
+        config.setup.working_dir = WORKSPACE_MOUNT.to_owned();
+        validate_workspace_config(config).expect("the workspace root is a valid working dir");
+
+        let mut config = valid_config();
+        config.setup.working_dir = format!("{WORKSPACE_MOUNT}/app");
+        let validated =
+            validate_workspace_config(config).expect("a workspace subdirectory is valid");
+        assert_eq!(validated.setup.working_dir, "/workspace/app");
+    }
+
+    #[test]
+    fn alternate_loopback_app_urls_are_accepted() {
+        let mut config = valid_config();
+        config.app_url = "http://127.0.0.2:3000/".to_owned();
+        validate_workspace_config(config).expect("127.0.0.2 is loopback");
+
+        let mut config = valid_config();
+        config.app_url = "http://[::1]:3000/".to_owned();
+        validate_workspace_config(config).expect("::1 is loopback");
+    }
+
+    #[test]
+    fn declared_service_name_app_url_host_is_accepted() {
+        let mut config = valid_config();
+        config.app_url = "http://web:3000/".to_owned();
+        config.services.push(ServiceConfig {
+            name: "web".to_owned(),
+            role: ServiceRole::Backing,
+            image: Some("nginx:1.27".to_owned()),
+            command: Vec::new(),
+            ports: vec![8080],
+            env: BTreeMap::new(),
+            depends_on: Vec::new(),
+            readiness: readiness(8080),
+            health: None,
+        });
+        let validated =
+            validate_workspace_config(config).expect("a declared service host is allowed");
+        assert_eq!(validated.app_url, "http://web:3000/");
     }
 
     #[test]
