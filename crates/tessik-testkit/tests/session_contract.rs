@@ -26,6 +26,8 @@ use tessik_testkit::{
 
 /// Label the daemon stamps on every resource a Session owns.
 const SESSION_LABEL: &str = "dev.tessik.session";
+/// Label carrying the setup cache key shared by a Workspace's cache volumes.
+const CACHE_KEY_LABEL: &str = "dev.tessik.cache-key";
 /// Label naming the configured Service a container runs.
 const SERVICE_LABEL: &str = "dev.tessik.service";
 /// Label marking a resource as Tessik-owned.
@@ -312,6 +314,20 @@ fn container_records(fake: &FakeRuntime) -> Vec<String> {
         .collect()
 }
 
+/// Reads the fake runtime's emulated volume state, treating absence as empty.
+fn read_volumes(fake: &FakeRuntime) -> serde_json::Map<String, Value> {
+    let path = fake.state_dir().join("volumes.json");
+    match fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str::<Value>(&text)
+            .expect("volumes.json should be JSON")
+            .as_object()
+            .cloned()
+            .expect("volumes.json should be an object"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+        Err(error) => panic!("volumes.json should exist at {}: {error}", path.display()),
+    }
+}
+
 /// Reads the fake runtime's emulated network state.
 fn read_networks(fake: &FakeRuntime) -> serde_json::Map<String, Value> {
     let path = fake.state_dir().join("networks.json");
@@ -373,17 +389,45 @@ async fn ready_session_reports_a_reachable_endpoint_and_end_removes_resources() 
         .expect("container create should name its container")
         .to_owned();
 
-    let volumes: Vec<String> = matching(&invocations, &["volume", "create"])
-        .iter()
-        .map(|argv| {
-            argv.last()
-                .cloned()
-                .expect("volume create should name a volume")
-        })
-        .collect();
+    let volume_creates = matching(&invocations, &["volume", "create"]);
+    assert_eq!(
+        volume_creates.len(),
+        1,
+        "a declared cache directory should create one named volume: {volume_creates:?}"
+    );
+    let volume_create = volume_creates[0];
+    let volume_name = volume_create
+        .last()
+        .expect("volume create should name a volume")
+        .clone();
+    let canonical = fs::canonicalize(workspace.path())
+        .expect("Workspace should canonicalize")
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(
+        label(volume_create, "dev.tessik.workspace"),
+        Some(canonical.as_str()),
+        "a cache volume should be labelled with the canonical Workspace"
+    );
+    assert_eq!(
+        label(volume_create, SESSION_LABEL),
+        None,
+        "cache volumes outlive the Session and must not carry its label"
+    );
+    let cache_key = label(volume_create, CACHE_KEY_LABEL)
+        .expect("a cache volume should carry its cache key");
+    assert_eq!(cache_key.len(), 64, "the cache key should be a hex digest");
     assert!(
-        !volumes.is_empty(),
-        "a declared cache directory should create a named volume"
+        cache_key.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "the cache key should be hex: {cache_key:?}"
+    );
+    let digest = volume_name
+        .strip_prefix("tessik-cache-")
+        .and_then(|rest| rest.strip_suffix("-0-node_modules"))
+        .expect("the cache volume name should embed its key and cache directory");
+    assert_eq!(
+        digest, cache_key,
+        "the volume name should embed the cache key"
     );
 
     let ended = contract.end(session.session_id).await;
@@ -404,15 +448,22 @@ async fn ready_session_reports_a_reachable_endpoint_and_end_removes_resources() 
         was_removed(&after, &["network", "rm"], network_name),
         "end should remove network {network_name}: {after:?}"
     );
-    for volume in &volumes {
-        assert!(
-            was_removed(&after, &["volume", "rm"], volume),
-            "end should remove volume {volume}: {after:?}"
-        );
-    }
+    assert!(
+        !was_removed(&after, &["volume", "rm"], &volume_name),
+        "end must not remove the workspace cache volume {volume_name}: {after:?}"
+    );
     assert!(
         container_records(&contract.fake).is_empty(),
         "end should leave no containers behind"
+    );
+    assert!(
+        read_networks(&contract.fake).is_empty(),
+        "end should leave no networks behind"
+    );
+    let volumes = read_volumes(&contract.fake);
+    assert!(
+        volumes.contains_key(&volume_name),
+        "the workspace cache volume should survive session.end: {volumes:?}"
     );
 
     contract.shut_down().await;

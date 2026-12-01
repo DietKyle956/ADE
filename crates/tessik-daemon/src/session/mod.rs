@@ -109,7 +109,16 @@ impl Sessions {
         };
 
         let session_id = SessionId::new();
-        let plan = Plan::new(session_id, &params.workspace, &config, &self.inner.data_dir);
+        let plan = match Plan::new(session_id, &params.workspace, &config, &self.inner.data_dir) {
+            Ok(plan) => plan,
+            Err(error) => {
+                return Outcome::error(ToolError::with_data(
+                    INVALID_CONFIG,
+                    error.to_string(),
+                    error.data(),
+                ));
+            }
+        };
         let entry = Arc::new(Entry::new(params.workspace.clone(), params.name.clone()));
         // Take the lifecycle lock before publishing the entry, so a concurrent
         // `end` cannot tear down a half-built Environment.
@@ -432,10 +441,54 @@ readiness = { tcp_port = 5432 }
         }
     }
 
-    /// Asserts the fake runtime holds no container, network, or volume.
-    fn assert_no_resources(fake: &FakeRuntime) {
+    /// Reads one `--label key=value` value from a traced argv.
+    fn label_value<'a>(argv: &'a [String], key: &str) -> Option<&'a str> {
+        let mut index = 0;
+        while index + 1 < argv.len() {
+            if argv[index] == "--label"
+                && let Some((name, value)) = argv[index + 1].split_once('=')
+                && name == key
+            {
+                return Some(value);
+            }
+            index += 1;
+        }
+        None
+    }
+
+    /// Reports whether `argv` is a traced setup `exec` of the fixture command.
+    fn is_setup_exec(argv: &[String]) -> bool {
+        argv.first().is_some_and(|word| word == "exec")
+            && argv.ends_with(&["npm".to_owned(), "install".to_owned()])
+    }
+
+    /// Returns the cache volume names created by traced invocations.
+    fn created_volumes(invocations: &[Vec<String>]) -> Vec<String> {
+        invocations
+            .iter()
+            .filter(|argv| argv.len() >= 3 && argv[0] == "volume" && argv[1] == "create")
+            .filter_map(|argv| argv.last().cloned())
+            .collect()
+    }
+
+    /// Returns the setup completion markers under the data root.
+    fn markers(data: &Path) -> Vec<String> {
+        let directory = data.join("setup-cache");
+        let Ok(entries) = fs::read_dir(&directory) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".complete"))
+            .collect()
+    }
+
+    /// Asserts no Session-scoped resource remains, and that the Workspace's
+    /// cache volumes persist with workspace and cache-key labels but no
+    /// Session label.
+    fn assert_no_containers_or_networks(fake: &FakeRuntime, workspace: &Path) {
         assert_eq!(state_document(fake, "networks.json"), json!({}));
-        assert_eq!(state_document(fake, "volumes.json"), json!({}));
         let directory = fake.state_dir().join("containers");
         if let Ok(entries) = fs::read_dir(&directory) {
             let leftovers: Vec<String> = entries
@@ -445,6 +498,36 @@ readiness = { tcp_port = 5432 }
             assert!(
                 leftovers.is_empty(),
                 "containers left behind: {leftovers:?}"
+            );
+        }
+
+        let volumes = state_document(fake, "volumes.json");
+        let volumes = volumes
+            .as_object()
+            .expect("volumes.json should hold an object");
+        assert!(!volumes.is_empty(), "cache volumes should survive");
+        let canonical = fs::canonicalize(workspace).expect("canonicalize workspace");
+        let canonical = canonical.to_string_lossy();
+        for (name, record) in volumes {
+            let labels = record
+                .get("labels")
+                .and_then(Value::as_object)
+                .unwrap_or_else(|| panic!("volume {name} should carry labels"));
+            assert_eq!(
+                labels.get("dev.tessik.workspace").and_then(Value::as_str),
+                Some(canonical.as_ref()),
+                "volume {name} should be workspace-scoped"
+            );
+            assert!(
+                labels
+                    .get("dev.tessik.cache-key")
+                    .and_then(Value::as_str)
+                    .is_some_and(|key| key.len() == 64),
+                "volume {name} should name its cache-key digest"
+            );
+            assert!(
+                !labels.contains_key("dev.tessik.session"),
+                "volume {name} must not be Session-scoped"
             );
         }
     }
@@ -527,13 +610,46 @@ readiness = { tcp_port = 5432 }
         network.push(format!("tessik-{id}"));
         assert!(contains(&invocations, &network), "network create argv");
 
+        let canonical = fs::canonicalize(harness.workspace.path())
+            .expect("canonicalize workspace")
+            .to_string_lossy()
+            .into_owned();
+        let volume_create = invocations
+            .iter()
+            .find(|argv| argv.len() >= 2 && argv[0] == "volume" && argv[1] == "create")
+            .expect("volume create invocation");
+        let volume_name = volume_create.last().expect("volume name").clone();
+        let cache_key = label_value(volume_create, "dev.tessik.cache-key")
+            .expect("volume create should carry the cache key")
+            .to_owned();
+        assert_eq!(
+            label_value(volume_create, "dev.tessik.workspace"),
+            Some(canonical.as_str()),
+            "cache volumes are labelled with the canonical workspace"
+        );
+        assert_eq!(
+            label_value(volume_create, "dev.tessik.session"),
+            None,
+            "cache volumes are workspace-scoped, not Session-scoped"
+        );
+
         let mut volume = vec!["volume".to_owned(), "create".to_owned()];
         volume.extend(label_args(&[
-            ("dev.tessik.session", id.to_string()),
-            ("dev.tessik.workspace", workspace.clone()),
+            ("dev.tessik.workspace", canonical.clone()),
+            ("dev.tessik.cache-key", cache_key),
         ]));
-        volume.push(format!("tessik-{id}-node_modules-0"));
+        volume.push(volume_name.clone());
         assert!(contains(&invocations, &volume), "volume create argv");
+
+        let digest = volume_name
+            .strip_prefix("tessik-cache-")
+            .and_then(|rest| rest.strip_suffix("-0-node_modules"))
+            .expect("cache volume should name its key and cache directory");
+        assert_eq!(digest.len(), 64, "cache key is a 64-character digest");
+        assert!(
+            digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "cache volume name embeds a hex digest: {digest:?}"
+        );
 
         assert!(contains(
             &invocations,
@@ -563,7 +679,7 @@ readiness = { tcp_port = 5432 }
         web_create.extend(["-v".to_owned(), format!("{workspace}:/workspace")]);
         web_create.extend([
             "-v".to_owned(),
-            format!("tessik-{id}-node_modules-0:/workspace/node_modules"),
+            format!("{volume_name}:/workspace/node_modules"),
         ]);
         web_create.extend([
             APP_IMAGE.to_owned(),
@@ -638,7 +754,7 @@ readiness = { tcp_port = 5432 }
     }
 
     #[tokio::test]
-    async fn setup_failure_reports_failure_and_removes_everything() {
+    async fn setup_failure_reports_failure_and_keeps_cache_volumes() {
         let mut harness = Harness::new();
         let workspace = harness.write_config();
         harness
@@ -675,7 +791,11 @@ readiness = { tcp_port = 5432 }
         assert_eq!(data["stderr_tail"], "boom");
         assert!(!sessions.exists(&id));
 
-        assert_no_resources(&harness.fake);
+        assert_no_containers_or_networks(&harness.fake, harness.workspace.path());
+        assert!(
+            markers(harness.data.path()).is_empty(),
+            "a failed setup must record no completion marker"
+        );
 
         let log = fs::read_to_string(log_dir(harness.data.path(), id).join("web.log"))
             .expect("setup log");
@@ -699,14 +819,12 @@ readiness = { tcp_port = 5432 }
                 format!("tessik-{id}")
             ]
         ));
-        assert!(contains(
-            &invocations,
-            &[
-                "volume".to_owned(),
-                "rm".to_owned(),
-                format!("tessik-{id}-node_modules-0")
-            ]
-        ));
+        assert!(
+            !invocations
+                .iter()
+                .any(|argv| argv.len() >= 2 && argv[0] == "volume" && argv[1] == "rm"),
+            "cache volumes must outlive the Session: {invocations:?}"
+        );
     }
 
     #[tokio::test]
@@ -765,7 +883,7 @@ readiness = { tcp_port = 5432 }
                 .iter()
                 .all(|service| service.state == ServiceState::Exited)
         );
-        assert_no_resources(&harness.fake);
+        assert_no_containers_or_networks(&harness.fake, harness.workspace.path());
     }
 
     #[tokio::test]
@@ -853,7 +971,7 @@ readiness = { tcp_port = 5432 }
             }
         );
 
-        assert_no_resources(&harness.fake);
+        assert_no_containers_or_networks(&harness.fake, harness.workspace.path());
     }
 
     #[tokio::test]
@@ -925,6 +1043,165 @@ readiness = { tcp_port = 5432 }
                 session_id: second.session_id,
             })
             .await;
-        assert_no_resources(&harness.fake);
+        assert_no_containers_or_networks(&harness.fake, harness.workspace.path());
+    }
+
+    #[tokio::test]
+    async fn second_session_with_unchanged_lockfiles_skips_setup() {
+        let mut harness = Harness::new();
+        let workspace = harness.write_config();
+        let sessions = harness.sessions(Duration::from_millis(1500)).await;
+
+        let first = create(&sessions, &workspace, None).await;
+        assert_eq!(first.state, SessionState::Ready);
+        let _ = sessions
+            .end(&SessionEndParams {
+                session_id: first.session_id,
+            })
+            .await;
+
+        harness.fake.clear_trace().expect("clear trace");
+        let second = create(&sessions, &workspace, None).await;
+
+        assert_eq!(second.state, SessionState::Ready);
+        let invocations = invocations(&harness.fake);
+        assert!(
+            !invocations.iter().any(|argv| is_setup_exec(argv)),
+            "unchanged lockfiles should reuse the cached setup: {invocations:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn changed_lockfile_reruns_setup() {
+        let mut harness = Harness::new();
+        let workspace = harness.write_config();
+        let sessions = harness.sessions(Duration::from_millis(1500)).await;
+
+        let first = create(&sessions, &workspace, None).await;
+        assert_eq!(first.state, SessionState::Ready);
+        let first_volume = created_volumes(&invocations(&harness.fake))
+            .into_iter()
+            .next()
+            .expect("the first Session creates a cache volume");
+        let _ = sessions
+            .end(&SessionEndParams {
+                session_id: first.session_id,
+            })
+            .await;
+
+        fs::write(
+            harness.workspace.path().join("package-lock.json"),
+            "lock-v1",
+        )
+        .expect("write lockfile");
+        harness.fake.clear_trace().expect("clear trace");
+        let second = create(&sessions, &workspace, None).await;
+
+        assert_eq!(second.state, SessionState::Ready);
+        let invocations = invocations(&harness.fake);
+        assert!(
+            invocations.iter().any(|argv| is_setup_exec(argv)),
+            "a changed lockfile should rerun setup: {invocations:?}"
+        );
+        let second_volume = created_volumes(&invocations)
+            .into_iter()
+            .next()
+            .expect("the second Session creates a cache volume");
+        assert_ne!(
+            first_volume, second_volume,
+            "a changed key should name a distinct cache volume"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_setup_leaves_no_marker_and_retry_reruns_setup() {
+        let mut harness = Harness::new();
+        let workspace = harness.write_config();
+        harness
+            .fake
+            .scenario(json!({
+                "exec_failures": [{
+                    "match": ["npm", "install"],
+                    "exit_code": 2,
+                    "stderr": "boom",
+                }],
+            }))
+            .expect("scenario");
+        let sessions = harness.sessions(Duration::from_millis(500)).await;
+
+        let outcome = sessions
+            .create(&SessionCreateParams {
+                workspace: workspace.clone(),
+                name: None,
+            })
+            .await;
+        let error = match outcome {
+            Outcome::Error { error } => error,
+            other => panic!("expected setup failure, got {other:?}"),
+        };
+        assert_eq!(error.code, SETUP_FAILED);
+        assert!(
+            markers(harness.data.path()).is_empty(),
+            "a failed setup must record no completion marker"
+        );
+
+        harness.fake.scenario(json!({})).expect("reset scenario");
+        harness.fake.clear_trace().expect("clear trace");
+        let data = create(&sessions, &workspace, None).await;
+
+        assert_eq!(data.state, SessionState::Ready);
+        let invocations = invocations(&harness.fake);
+        assert!(
+            invocations.iter().any(|argv| is_setup_exec(argv)),
+            "a retry after a failed setup should rerun setup: {invocations:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_cache_volume_invalidates_the_marker() {
+        let mut harness = Harness::new();
+        let workspace = harness.write_config();
+        let sessions = harness.sessions(Duration::from_millis(1500)).await;
+
+        let first = create(&sessions, &workspace, None).await;
+        let volume = created_volumes(&invocations(&harness.fake))
+            .into_iter()
+            .next()
+            .expect("the first Session creates a cache volume");
+        let _ = sessions
+            .end(&SessionEndParams {
+                session_id: first.session_id,
+            })
+            .await;
+        assert_eq!(markers(harness.data.path()).len(), 1);
+
+        let status = std::process::Command::new(harness.fake.binary())
+            .args(["volume", "rm", &volume])
+            .envs(harness.fake.env())
+            .status()
+            .expect("run the fake runtime");
+        assert!(status.success(), "removing the cache volume should succeed");
+        assert!(
+            state_document(&harness.fake, "volumes.json")
+                .get(volume.as_str())
+                .is_none(),
+            "the cache volume should be gone before the next Session"
+        );
+
+        harness.fake.clear_trace().expect("clear trace");
+        let second = create(&sessions, &workspace, None).await;
+
+        assert_eq!(second.state, SessionState::Ready);
+        let invocations = invocations(&harness.fake);
+        assert!(
+            invocations.iter().any(|argv| is_setup_exec(argv)),
+            "a missing cache volume should invalidate the marker and rerun setup: {invocations:?}"
+        );
+        assert!(
+            state_document(&harness.fake, "volumes.json")
+                .get(volume.as_str())
+                .is_some(),
+            "the next Session should recreate the cache volume"
+        );
     }
 }

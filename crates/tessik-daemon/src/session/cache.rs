@@ -4,10 +4,6 @@
 //! until the inputs that shape it change. This module derives the key those
 //! inputs hash to, names the volumes that carry the result across Sessions, and
 //! tracks a marker recording that setup completed for the current key.
-//!
-//! Nothing consumes this identity until provisioning wires the setup cache in;
-//! the allowance keeps that staging invisible to the `dead_code` lint.
-#![allow(dead_code)]
 
 use std::fmt::Write as _;
 use std::fs;
@@ -17,6 +13,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use crate::config::{APP_IMAGE, ConfigError, ServiceRole, WorkspaceConfig};
+use crate::runtime::{Runtime, RuntimeError};
 
 /// Container label carrying the setup cache key.
 pub const CACHE_KEY_LABEL: &str = "dev.tessik.cache-key";
@@ -142,6 +139,34 @@ impl SetupCache {
             fs::create_dir_all(parent)?;
         }
         fs::write(&self.marker, b"")
+    }
+
+    /// Reports whether a later Session can trust this setup result.
+    ///
+    /// A missing marker is a miss. A marker only counts when every cache
+    /// volume still exists: a volume can disappear between Sessions (a manual
+    /// `volume rm`, a pruned host), and trusting a marker whose result is gone
+    /// would make the app run against an empty cache. When a volume is
+    /// missing the marker is removed, so a failed rerun can never leave a
+    /// marker a later Session trusts; a failure to remove it is logged and
+    /// treated as a miss.
+    pub(crate) async fn is_complete(&self, runtime: &Runtime) -> Result<bool, RuntimeError> {
+        if !self.has_marker() {
+            return Ok(false);
+        }
+        for volume in &self.volumes {
+            if !runtime.volume_exists(&volume.name).await? {
+                if let Err(error) = self.invalidate() {
+                    tracing::warn!(
+                        volume = %volume.name,
+                        %error,
+                        "could not remove setup-cache marker for a missing volume"
+                    );
+                }
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Removes the completion marker; a missing marker is not an error.
