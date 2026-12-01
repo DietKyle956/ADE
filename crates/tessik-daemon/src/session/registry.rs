@@ -52,6 +52,11 @@ pub(crate) struct EntryState {
     /// Service statuses, kept current by the background supervisors.
     pub(crate) services: Vec<ServiceStatus>,
     /// Session-wide state as last published by provisioning or supervision.
+    ///
+    /// F3 exposes no read method (`session.get` is F4), so this stays in the
+    /// registry rather than on the wire after create: it keeps the live state
+    /// accurate for F4's read path, while F3 surfaces a supervision failure as
+    /// a `failed` Service in `session.end`.
     pub(crate) session_state: SessionState,
 }
 

@@ -97,6 +97,7 @@ impl Plan {
                 failed: false,
                 last_error: None,
                 log_tail: String::new(),
+                log_seen: 0,
             })
             .collect()
     }
@@ -123,6 +124,8 @@ pub(crate) struct ServiceRun {
     pub(crate) last_error: Option<String>,
     /// Bounded tail of this Service's captured log.
     pub(crate) log_tail: String,
+    /// Bytes of the container's cumulative log already persisted.
+    pub(crate) log_seen: usize,
 }
 
 impl ServiceRun {

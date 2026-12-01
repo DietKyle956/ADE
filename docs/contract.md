@@ -258,13 +258,15 @@ health path, issues an HTTP GET and expects a 2xx or 3xx response.
 
 A detected container exit, or a failed health probe, triggers a restart with
 bounded backoff: the delay before the second, third, and fourth start is 1, 2,
-and 4 seconds. A restart increments `restart_count`, refreshes the Service's
-published host ports and `endpoint`, returns the Service to `ready` once
-readiness passes, and updates the registry's Service statuses.
+and 4 seconds. A restart below the threshold increments `restart_count`,
+refreshes the Service's published host ports and `endpoint`, returns the
+Service to `ready` once readiness passes, and updates the registry's Service
+statuses.
 
-Three restarts within five minutes mark the Service `failed`, record
-`last_error` and `log_tail`, and set the Session `degraded`. Supervision of that
-Service stops, and a failed Service stays failed until the Session ends.
+The third restart within five minutes is the last one attempted: reaching the
+threshold marks the Service `failed`, records `last_error` and `log_tail`, and
+sets the Session `degraded`. Supervision of that Service stops, and a failed
+Service stays failed until the Session ends.
 
 Health is declared per Service, with the probe interval in seconds (default 5)
 and an optional HTTP path:
@@ -284,7 +286,8 @@ Daemon-wide overrides are read once at startup. `TESSIK_HEALTH_INTERVAL_MS`
 Service's `health.interval_seconds`; `TESSIK_RESTART_THRESHOLD` (default 3) sets
 the restarts within the window that mark a Service failed; and
 `TESSIK_RESTART_WINDOW_MS` (default 300000) sets that window. The interval and
-the window are milliseconds.
+the window are milliseconds; an unset, blank, non-numeric, or zero value falls
+back to its default.
 
 ### Setup caching
 

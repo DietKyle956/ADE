@@ -222,8 +222,14 @@ async fn supervise(
             }
             ContainerStatus::Exited | ContainerStatus::Unknown(_) => {
                 let code = state.exit_code.unwrap_or(-1);
-                let captured =
-                    logs::capture(&runtime, &run.container, &log_dir, &run.service.name).await;
+                let captured = logs::capture(
+                    &runtime,
+                    &run.container,
+                    &log_dir,
+                    &run.service.name,
+                    &mut run.log_seen,
+                )
+                .await;
                 let tail = logs::tail(&captured);
                 run.log_tail = tail.clone();
                 last_error = Some(if tail.is_empty() {
@@ -315,6 +321,26 @@ async fn supervise(
         )
         .await;
         if entry.is_ended() {
+            return;
+        }
+
+        // "Three restarts within five minutes mark the Service failed": the
+        // restart that reaches the threshold is the last one this Service
+        // gets. Prune first so a slow restart cannot fail a Service on a stale
+        // timestamp from outside the window.
+        let now = Instant::now();
+        restarts.retain(|started| now.duration_since(*started) < settings.restart_window);
+        if restarts.len() >= settings.restart_threshold {
+            run.ready = false;
+            run.failed = true;
+            publish(
+                &entry,
+                &run,
+                ServiceState::Failed,
+                restart_count,
+                &last_error,
+            )
+            .await;
             return;
         }
 

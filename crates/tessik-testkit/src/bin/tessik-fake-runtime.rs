@@ -1046,7 +1046,12 @@ fn halt_holder(state: &Path, name: &str, container: &Value) {
     let _ = fs::remove_file(marker);
 }
 
-/// Starts a container, honouring crash and never-ready scenarios.
+/// Starts a container, honouring start-failure, crash, and never-ready
+/// scenarios.
+///
+/// A `start_failures` match fails the invocation like a real engine refusing
+/// to start: the container record is left exactly as it was, so a caller can
+/// observe that it was never marked running.
 fn start_container(state: &Path, args: &[String], scenario: &Scenario) -> i32 {
     let Some(name) = last_positional(args) else {
         return fail("container name is required");
@@ -1054,6 +1059,10 @@ fn start_container(state: &Path, args: &[String], scenario: &Scenario) -> i32 {
     let Some(mut container) = load_container(state, name) else {
         return fail(format!("no such container: {name}"));
     };
+
+    if scenario_matches(scenario, "start_failures", name, &container) {
+        return fail(format!("failed to start container {name}: start failed"));
+    }
 
     halt_holder(state, name, &container);
     container["holder_pid"] = Value::Null;

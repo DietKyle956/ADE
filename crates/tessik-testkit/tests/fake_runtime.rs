@@ -1059,6 +1059,40 @@ fn crash_on_start_matches_the_service_label_too() {
 }
 
 #[test]
+fn start_failures_scenario_fails_the_start_without_running_the_container() {
+    let harness = Harness::new();
+    harness.scenario(json!({"start_failures": ["web"]}));
+    success(&harness.run(&[
+        "create",
+        "--name",
+        "web",
+        "-p",
+        "127.0.0.1::3000",
+        "node:20",
+    ]));
+
+    failure(
+        &harness.run(&["start", "web"]),
+        125,
+        "Error: failed to start container web: start failed",
+    );
+
+    let untouched = harness.container("web");
+    assert_eq!(
+        untouched["status"],
+        json!("created"),
+        "a failed start must leave the container unstarted"
+    );
+    assert_eq!(untouched["exit_code"], json!(null));
+    assert_eq!(untouched["holder_pid"], json!(null));
+    assert_eq!(untouched["ports"][0]["host"], json!(null));
+    let inspect: Value = serde_json::from_str(&success(&harness.run(&["inspect", "web"])))
+        .expect("inspect should be JSON");
+    assert_eq!(inspect[0]["State"]["Status"], json!("created"));
+    assert_eq!(inspect[0]["NetworkSettings"]["Ports"], json!({}));
+}
+
+#[test]
 fn stopping_a_never_started_container_records_a_clean_exit() {
     let harness = Harness::new();
     success(&harness.run(&["create", "--name", "web", "node:20"]));

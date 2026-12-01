@@ -202,9 +202,14 @@ impl Sessions {
                 readiness::wait_until_ready(&mut runs, self.inner.readiness_timeout).await;
                 readiness::report_exited(&runtime, &mut runs).await;
                 for run in &mut runs {
-                    let captured =
-                        logs::capture(&runtime, &run.container, &plan.log_dir, &run.service.name)
-                            .await;
+                    let captured = logs::capture(
+                        &runtime,
+                        &run.container,
+                        &plan.log_dir,
+                        &run.service.name,
+                        &mut run.log_seen,
+                    )
+                    .await;
                     run.log_tail = logs::tail(&captured);
                 }
 
