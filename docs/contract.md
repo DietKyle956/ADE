@@ -263,8 +263,10 @@ in this build.
 Completion is recorded only after the Setup command exits zero, so a failed
 setup leaves no completion marker and the next Session reruns. Completion
 markers live under the daemon data directory, keyed by cache key. A completion
-marker whose cache volume is missing is discarded, and setup reruns. On a
-rerun, setup output still lands in the app Service log exactly as before.
+marker whose cache volume is missing is discarded, and setup reruns. If that
+marker cannot be discarded, `session.create` fails with `provision_failed` at
+step `cache` rather than trusting it. On a rerun, setup output still lands in
+the app Service log exactly as before.
 
 ## session.end
 

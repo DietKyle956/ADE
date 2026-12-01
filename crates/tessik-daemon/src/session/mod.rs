@@ -1239,6 +1239,7 @@ readiness = { tcp_port = 5432 }
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn unremovable_stale_marker_fails_provisioning_without_running_setup() {
         use std::os::unix::fs::PermissionsExt;
