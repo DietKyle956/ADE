@@ -1,23 +1,30 @@
-//! Tessik daemon library (walking skeleton).
+//! Tessik daemon library.
 //!
-//! [`run`] owns the whole daemon lifecycle: it prepares the data directory,
-//! binds the Unix socket, serves newline-delimited JSON requests, and shuts
-//! down cleanly on `SIGTERM`/`SIGINT` while removing its socket file.
+//! [`run`] owns the whole daemon lifecycle: it prepares the runtime and data
+//! directories, takes a process-lifetime instance lock, recovers from a stale
+//! socket left behind by a killed daemon, publishes its pid, binds the Unix
+//! socket, serves newline-delimited JSON requests, and shuts down cleanly on
+//! `SIGTERM`/`SIGINT` while removing its socket and pid file. The instance
+//! lock file intentionally stays on disk so a later run can reuse it, and the
+//! advisory lock is released when the process exits.
 
-use std::fs;
-use std::io;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, Write as _};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
+use std::process;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use clap::Parser;
-use serde_json::Value;
+use serde_json::{Value, json};
+use tessik_protocol::paths::{INSTANCE_LOCK_FILE, PID_FILE};
 use tessik_protocol::{
     ContractVersion, ContractVersionParams, ErrorCode, FrameError, Method, NOT_IMPLEMENTED,
-    Outcome, PathInputs, Request, Response, ToolError, init_logging, read_frame, resolve,
-    write_frame,
+    Outcome, PathInputs, Request, Response, ToolCallParams, ToolError, UNKNOWN_SESSION,
+    UNKNOWN_TOOL, find_tool, init_logging, read_frame, resolve, tools, write_frame,
 };
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedWriteHalf;
@@ -37,6 +44,10 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// a slow client applies backpressure to its own reader instead of buffering
 /// unbounded work.
 const MAX_IN_FLIGHT: usize = 128;
+
+/// Process exit status used when another daemon already owns the runtime
+/// directory's instance lock.
+pub const EXIT_ALREADY_RUNNING: i32 = 75;
 
 /// Command-line arguments for the `tessikd` daemon.
 #[derive(Debug, Parser)]
@@ -92,6 +103,97 @@ pub enum DaemonError {
         #[source]
         source: io::Error,
     },
+    /// Another daemon already owns the runtime directory's instance lock.
+    #[error(
+        "another tessikd instance is already running and owns the instance lock {lock} for \
+         runtime directory {runtime_dir}; refusing to start on socket {socket}"
+    )]
+    AlreadyRunning {
+        /// Socket the refused daemon was asked to serve.
+        socket: PathBuf,
+        /// Runtime directory holding the lock.
+        runtime_dir: PathBuf,
+        /// Instance lock file owned by the running daemon.
+        lock: PathBuf,
+    },
+    /// The instance lock file could not be opened.
+    #[error("failed to open instance lock {path}: {source}")]
+    LockOpen {
+        /// Lock file that could not be opened.
+        path: PathBuf,
+        /// Underlying I/O failure.
+        #[source]
+        source: io::Error,
+    },
+    /// The instance lock file could not be restricted to its owner.
+    #[error("failed to set instance lock {path} to mode 0600: {source}")]
+    LockMode {
+        /// Lock file that could not be restricted.
+        path: PathBuf,
+        /// Underlying I/O failure.
+        #[source]
+        source: io::Error,
+    },
+    /// The instance lock could not be taken.
+    #[error("failed to lock instance lock {path}: {source}")]
+    Lock {
+        /// Lock file that could not be locked.
+        path: PathBuf,
+        /// Underlying I/O failure.
+        #[source]
+        source: io::Error,
+    },
+    /// The socket path exists but does not name a Unix socket.
+    #[error(
+        "failed to bind Unix socket {path}: the path already exists and is not a Unix socket, \
+         so it was left untouched"
+    )]
+    SocketNotSocket {
+        /// Offending path.
+        path: PathBuf,
+    },
+    /// Another process already serves the socket path.
+    #[error("socket path {path} is already served by a live listener; refusing to remove it")]
+    SocketLive {
+        /// Offending path.
+        path: PathBuf,
+    },
+    /// The existing socket path could not be inspected.
+    #[error("failed to probe existing socket path {path}: {source}")]
+    SocketProbe {
+        /// Socket path that could not be probed.
+        path: PathBuf,
+        /// Underlying I/O failure.
+        #[source]
+        source: io::Error,
+    },
+    /// The stale socket file could not be removed.
+    #[error("failed to remove stale socket {path}: {source}")]
+    StaleSocket {
+        /// Socket path that could not be removed.
+        path: PathBuf,
+        /// Underlying I/O failure.
+        #[source]
+        source: io::Error,
+    },
+    /// The pid file could not be published.
+    #[error("failed to write pid file {path}: {source}")]
+    PidFile {
+        /// Pid file that could not be written.
+        path: PathBuf,
+        /// Underlying I/O failure.
+        #[source]
+        source: io::Error,
+    },
+    /// The pid file could not be removed during shutdown.
+    #[error("failed to remove pid file {path}: {source}")]
+    PidRemove {
+        /// Pid file that could not be removed.
+        path: PathBuf,
+        /// Underlying I/O failure.
+        #[source]
+        source: io::Error,
+    },
     /// The listening socket could not be bound.
     #[error("failed to bind Unix socket {path}: {source}")]
     Bind {
@@ -128,7 +230,14 @@ pub enum DaemonError {
     },
 }
 
-/// Binds the socket, serves requests until a shutdown signal, then cleans up.
+/// Acquires the instance lock, recovers a stale socket, publishes the pid,
+/// binds the socket, serves requests until a shutdown signal, then cleans up.
+///
+/// The order matters to an operator: the instance lock is taken before any
+/// other runtime file is touched, so a second daemon exits without disturbing
+/// the first one; the stale socket is cleared only after the lock proves no
+/// other instance owns it; and the pid file is written before the socket
+/// exists, so a published pid always names a process that is about to serve.
 pub async fn run(args: Args) -> Result<(), DaemonError> {
     init_logging();
 
@@ -145,6 +254,18 @@ pub async fn run(args: Args) -> Result<(), DaemonError> {
     )?;
     prepare_directory(&paths.data_dir, paths.owns_data_dir, DirectoryKind::Data)?;
 
+    // Held until `run` returns, which releases the advisory lock. The lock
+    // file itself stays on disk so the next instance can reuse it.
+    let _instance_lock = acquire_instance_lock(&paths.runtime_dir, &paths.socket)?;
+
+    // A socket left behind by a killed daemon is stale and gets removed; a
+    // regular file or a live foreign listener is reported and preserved.
+    ensure_socket_available(&paths.socket)?;
+
+    // Declared after the lock so a normal return drops the pid file first and
+    // releases the lock last.
+    let pid_file = PidFile::write(&paths.runtime_dir)?;
+
     // Install shutdown handlers before binding: once the socket path exists a
     // signal must still reach the accept loop, otherwise the process could die
     // and leave the socket file behind.
@@ -158,6 +279,10 @@ pub async fn run(args: Args) -> Result<(), DaemonError> {
         source,
     })?;
     fs::set_permissions(&paths.socket, fs::Permissions::from_mode(0o600)).map_err(|source| {
+        // This socket file is ours and must not outlive a failed `run`, or the
+        // next instance would have to recover it as stale. Best effort: the
+        // original failure is the one worth reporting.
+        let _ = fs::remove_file(&paths.socket);
         DaemonError::SocketMode {
             path: paths.socket.clone(),
             source,
@@ -188,7 +313,176 @@ pub async fn run(args: Args) -> Result<(), DaemonError> {
         connections.shutdown().await;
     }
 
-    remove_socket(&paths.socket).await
+    remove_socket(&paths.socket).await?;
+    pid_file.remove()?;
+
+    Ok(())
+}
+
+/// Holds the process-lifetime advisory lock on the instance lock file.
+///
+/// Dropping the guard closes the file, which releases the lock. The lock file
+/// itself is deliberately not removed, so a later instance can reuse it and
+/// the lock remains atomic across restarts.
+struct InstanceLock {
+    /// Open lock file; closing it releases the advisory lock.
+    _file: File,
+}
+
+/// Opens and exclusively locks `runtime_dir`'s instance lock file.
+///
+/// The lock is non-blocking: a second daemon is refused immediately with
+/// [`DaemonError::AlreadyRunning`] instead of waiting for the first to exit.
+fn acquire_instance_lock(runtime_dir: &Path, socket: &Path) -> Result<InstanceLock, DaemonError> {
+    let path = runtime_dir.join(INSTANCE_LOCK_FILE);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|source| DaemonError::LockOpen {
+            path: path.clone(),
+            source,
+        })?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(|source| {
+        DaemonError::LockMode {
+            path: path.clone(),
+            source,
+        }
+    })?;
+
+    match file.try_lock() {
+        Ok(()) => Ok(InstanceLock { _file: file }),
+        Err(TryLockError::WouldBlock) => Err(DaemonError::AlreadyRunning {
+            socket: socket.to_path_buf(),
+            runtime_dir: runtime_dir.to_path_buf(),
+            lock: path,
+        }),
+        Err(TryLockError::Error(source)) => Err(DaemonError::Lock { path, source }),
+    }
+}
+
+/// Ensures `socket` is free, removing a socket left by a dead daemon.
+///
+/// Anything that is not a Unix socket is reported and left untouched, and so
+/// is a socket someone still listens on; only a socket that refuses
+/// connections (its owner is gone) is unlinked.
+fn ensure_socket_available(socket: &Path) -> Result<(), DaemonError> {
+    let metadata = match fs::symlink_metadata(socket) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => {
+            return Err(DaemonError::SocketProbe {
+                path: socket.to_path_buf(),
+                source,
+            });
+        }
+    };
+
+    if !metadata.file_type().is_socket() {
+        return Err(DaemonError::SocketNotSocket {
+            path: socket.to_path_buf(),
+        });
+    }
+
+    match StdUnixStream::connect(socket) {
+        Ok(_) => Err(DaemonError::SocketLive {
+            path: socket.to_path_buf(),
+        }),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+            ) =>
+        {
+            match fs::remove_file(socket) {
+                Ok(()) => Ok(()),
+                // The owner vanished between the probe and the unlink.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(source) => Err(DaemonError::StaleSocket {
+                    path: socket.to_path_buf(),
+                    source,
+                }),
+            }
+        }
+        Err(source) => Err(DaemonError::SocketProbe {
+            path: socket.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// Owns the published pid file, removing it on drop unless disarmed.
+struct PidFile {
+    /// Target pid file path.
+    path: PathBuf,
+    /// Whether dropping the guard should still remove the file.
+    armed: bool,
+}
+
+impl PidFile {
+    /// Atomically publishes the current process id in `runtime_dir`.
+    ///
+    /// The content is written to a same-directory temp file, synced, restricted
+    /// to its owner, and only then renamed over the target, so a reader never
+    /// observes a partially written pid.
+    fn write(runtime_dir: &Path) -> Result<Self, DaemonError> {
+        let path = runtime_dir.join(PID_FILE);
+        let temp_path = runtime_dir.join(format!("{PID_FILE}.{}.tmp", process::id()));
+
+        let written = (|| -> io::Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temp_path)?;
+            file.write_all(format!("{}\n", process::id()).as_bytes())?;
+            file.sync_all()?;
+            fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600))?;
+            drop(file);
+            fs::rename(&temp_path, &path)
+        })();
+
+        written.map_err(|source| {
+            // Leave no half-written temp file behind on failure.
+            let _ = fs::remove_file(&temp_path);
+            DaemonError::PidFile {
+                path: path.clone(),
+                source,
+            }
+        })?;
+
+        Ok(Self { path, armed: true })
+    }
+
+    /// Removes the pid file now and disarms the guard.
+    fn remove(mut self) -> Result<(), DaemonError> {
+        match fs::remove_file(&self.path) {
+            Ok(()) => {
+                self.armed = false;
+                Ok(())
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.armed = false;
+                Ok(())
+            }
+            Err(source) => Err(DaemonError::PidRemove {
+                path: self.path.clone(),
+                source,
+            }),
+        }
+    }
+}
+
+impl Drop for PidFile {
+    /// Removes the pid file best-effort if shutdown never reached [`Self::remove`].
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }
 
 /// Which directory a preparation failure belongs to, so errors name it.
@@ -408,6 +702,8 @@ fn dispatch(request: &Request, negotiated: bool) -> Response {
 
     match method {
         Method::ContractVersion => handshake_response(request),
+        Method::ToolsList => tools_list(request.id),
+        Method::ToolsCall => tools_call(request),
         other => not_implemented(request.id, other),
     }
 }
@@ -462,22 +758,117 @@ fn handshake_response(request: &Request) -> Response {
 
 /// Returns the result envelope for a known method whose Feature has not landed.
 fn not_implemented(id: u64, method: Method) -> Response {
-    let error = ToolError::new(
+    let outcome = Outcome::<Value>::error(ToolError::new(
         NOT_IMPLEMENTED,
         format!(
             "method {} is not implemented in this build",
             method.as_str()
         ),
-    );
-    match serde_json::to_value(Outcome::<Value>::error(error)) {
+    ));
+    tool_envelope(id, method, outcome)
+}
+
+/// Returns the catalog as the `tools.list` result envelope.
+///
+/// The catalog is static and needs no Session, so this never consults
+/// connection state and never fails on the protocol channel.
+fn tools_list(id: u64) -> Response {
+    tool_envelope(
+        id,
+        Method::ToolsList,
+        Outcome::ok(json!({ "tools": tools() })),
+    )
+}
+
+/// Validates a `tools.call` request and routes it to its Tool.
+///
+/// The order is part of the contract: params, then the Tool lookup, then the
+/// session rule, and only then the session lookup. An unknown Tool therefore
+/// reports `unknown_tool` even when its Session is also unknown.
+fn tools_call(request: &Request) -> Response {
+    let params = match ToolCallParams::from_value(request.params.clone()) {
+        Ok(params) => params,
+        Err(error) => return Response::error(Some(request.id), ErrorCode::InvalidParams, error),
+    };
+
+    let Some(tool) = find_tool(&params.name) else {
+        return domain_error(
+            request.id,
+            Method::ToolsCall,
+            ToolError::with_data(
+                UNKNOWN_TOOL,
+                format!("unknown tool: {}", params.name),
+                json!({ "tool": params.name }),
+            ),
+        );
+    };
+
+    if tool.requires_session() {
+        let Some(session_id) = params.session_id else {
+            return Response::error(
+                Some(request.id),
+                ErrorCode::InvalidParams,
+                format!("tool {} requires a session_id", tool.name),
+            );
+        };
+        // No session store exists yet, so every well-formed id is unknown.
+        return domain_error(
+            request.id,
+            Method::ToolsCall,
+            ToolError::with_data(
+                UNKNOWN_SESSION,
+                format!("unknown session: {session_id}"),
+                json!({ "session_id": session_id.to_string() }),
+            ),
+        );
+    }
+
+    // The remaining Tools (`session_create`) create their own Session, so a
+    // caller-supplied one cannot be honoured.
+    if params.session_id.is_some() {
+        return Response::error(
+            Some(request.id),
+            ErrorCode::InvalidParams,
+            format!("tool {} does not accept a session_id", tool.name),
+        );
+    }
+
+    tool_not_implemented(request.id, tool.name)
+}
+
+/// Serializes a domain envelope as the JSON-RPC result of a method.
+///
+/// Methods answer with an envelope rather than a protocol error, so this is the
+/// single construction site for the method and Tool domain envelopes produced
+/// through this helper; the handshake builds its own success and protocol error
+/// envelopes.
+fn tool_envelope(id: u64, method: Method, outcome: Outcome<Value>) -> Response {
+    match serde_json::to_value(outcome) {
         Ok(result) => Response::success(id, result),
         Err(error) => Response::error(
             Some(id),
             ErrorCode::Internal,
             format!(
-                "failed to serialize the not-implemented outcome for {}: {error}",
+                "failed to serialize the {} outcome: {error}",
                 method.as_str()
             ),
         ),
     }
+}
+
+/// Builds the `error` envelope for one domain failure.
+fn domain_error(id: u64, method: Method, error: ToolError) -> Response {
+    tool_envelope(id, method, Outcome::error(error))
+}
+
+/// Reports a Tool that exists but whose Feature has not landed.
+fn tool_not_implemented(id: u64, tool: &str) -> Response {
+    domain_error(
+        id,
+        Method::ToolsCall,
+        ToolError::new(
+            NOT_IMPLEMENTED,
+            format!("tool {tool} is not implemented in this build"),
+        ),
+    )
 }
