@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 publish = false
 
+[[bin]]
+name = "tessik-fake-runtime"
+path = "src/bin/tessik-fake-runtime.rs"
+
 [dependencies]
 tessik-protocol.workspace = true
 tokio.workspace = true
