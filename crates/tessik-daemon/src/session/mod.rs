@@ -8,13 +8,15 @@
 //! Environment, waits for readiness, captures each Service's logs, and starts
 //! one background supervisor per Service that is not already failed. `end`
 //! stops those supervisors, removes the Environment best-effort, and leaves
-//! the recorded logs on disk.
+//! the recorded logs on disk. `exec` runs one command in a live Session's app
+//! container and reports its bounded output.
 //!
 //! The registry lock is a synchronous mutex and is never held across an
 //! `.await`; each Session carries its own asynchronous lifecycle lock, which
 //! serializes provisioning against teardown.
 
 mod cache;
+mod exec;
 mod logs;
 mod provision;
 mod readiness;
@@ -30,14 +32,14 @@ use std::time::Duration;
 use serde_json::json;
 use tessik_protocol::{
     INVALID_CONFIG, Outcome, RUNTIME_UNAVAILABLE, ServiceState, ServiceStatus, SessionCreateParams,
-    SessionData, SessionEndParams, SessionId, SessionState, ToolError,
+    SessionData, SessionEndParams, SessionId, SessionState, ToolError, UNKNOWN_SESSION,
 };
 
-use crate::config::load_workspace_config;
+use crate::config::{ServiceRole, load_workspace_config};
 use crate::runtime::{RuntimeError, RuntimeHandle};
 
 use provision::Plan;
-use registry::{Entry, Phase, Registry};
+use registry::{Entry, ExecTarget, Phase, Registry};
 use supervision::SupervisionSettings;
 
 /// Environment variable overriding the readiness deadline, in milliseconds.
@@ -178,7 +180,22 @@ impl Sessions {
         let cache_lock = self.inner.cache_lock(plan.cache.key());
         let _cache_guard = cache_lock.lock_owned().await;
 
-        let entry = Arc::new(Entry::new(params.workspace.clone(), params.name.clone()));
+        // Validation guarantees exactly one app Service, so `exec` always has
+        // a single target container. Its working directory defaults to the
+        // setup working directory, which validation keeps inside /workspace.
+        let app = config
+            .services
+            .iter()
+            .find(|service| service.role == ServiceRole::App)
+            .expect("validated config declares exactly one app service");
+        let entry = Arc::new(Entry::new(
+            params.workspace.clone(),
+            params.name.clone(),
+            ExecTarget {
+                container: plan.container(&app.name),
+                working_dir: config.setup.working_dir.clone(),
+            },
+        ));
         // Take the lifecycle lock before publishing the entry, so a concurrent
         // `end` cannot tear down a half-built Environment.
         let mut state = entry.lock().await;
@@ -316,6 +333,16 @@ impl Sessions {
     pub fn exists(&self, id: &SessionId) -> bool {
         self.inner.registry.exists(id)
     }
+}
+
+/// Builds the `unknown_session` Tool error for an id the daemon has not
+/// registered or has already torn down.
+pub(crate) fn unknown_session(session_id: SessionId) -> ToolError {
+    ToolError::with_data(
+        UNKNOWN_SESSION,
+        format!("unknown session: {session_id}"),
+        json!({ "session_id": session_id.to_string() }),
+    )
 }
 
 /// Maps a runtime detection failure onto the `runtime_unavailable` Tool error.

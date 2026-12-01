@@ -4,9 +4,12 @@
 //! Three Sessions run against one daemon and one Workspace: the first runs the
 //! setup command, the second (same lockfile) skips it, and the third (changed
 //! lockfile) runs it again. A fourth test kills the app container and requires
-//! the supervisor to restart it. Marked `#[ignore]` because it needs a live
-//! Podman or Docker: the ordinary workspace test run skips it, and CI's Docker
-//! job runs it with `cargo test --workspace --all-targets -- --ignored container_`.
+//! the supervisor to restart it. A fifth proves `exec` runs in the app
+//! container: `pwd` reports the setup working directory, and a nonzero command
+//! still answers `ok` with its exit status and both stream tails. Marked
+//! `#[ignore]` because it needs a live Podman or Docker: the ordinary
+//! workspace test run skips it, and CI's Docker job runs it with
+//! `cargo test --workspace --all-targets -- --ignored container_`.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -15,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use tessik_daemon::runtime::{SESSION_LABEL, WORKSPACE_LABEL};
 use tessik_protocol::{
-    Client, LOG_TAIL_LIMIT, Method, Outcome, ServiceRole, ServiceState, ServiceStatus,
+    Client, ExecData, LOG_TAIL_LIMIT, Method, Outcome, ServiceRole, ServiceState, ServiceStatus,
     SessionCreateParams, SessionData, SessionEndParams, SessionId, SessionState,
 };
 use tessik_testkit::{DaemonPaths, TestDaemon, TestDaemonConfig, Workspace};
@@ -296,6 +299,126 @@ async fn container_supervisor_restarts_a_killed_app() {
         web.restart_count >= 1,
         "supervisor did not restart the killed `{APP_SERVICE}` Service: {web:?}"
     );
+
+    // Cache volumes outlive Sessions by design, so the test owns their removal.
+    remove_workspace_cache_volumes(&engine, &canonical_workspace);
+
+    client.close().await;
+    daemon.shutdown().await.expect("shut tessikd down");
+}
+
+#[tokio::test]
+#[ignore = "requires container runtime"]
+async fn container_exec_returns_stdout_stderr_and_exit_code() {
+    let workspace = Workspace::new().expect("create fixture Workspace");
+    workspace
+        .write("tessik.toml", WORKSPACE_CONFIG)
+        .expect("write tessik.toml");
+    workspace
+        .write(LOCKFILE, LOCKFILE_CONTENTS)
+        .expect("write package-lock.json");
+    allow_container_writes(&workspace);
+    let workspace_path = workspace
+        .path()
+        .to_str()
+        .expect("Workspace path is UTF-8")
+        .to_owned();
+    // The daemon keys the cache by the canonical path, so cleanup must too.
+    let canonical_workspace = std::fs::canonicalize(workspace.path())
+        .expect("canonicalize the fixture Workspace")
+        .to_str()
+        .expect("canonical Workspace path is UTF-8")
+        .to_owned();
+
+    // Pin the daemon to the engine the test uses: detection inside the
+    // daemon's cleared environment can otherwise choose a different engine.
+    let engine = resolve_engine();
+    let daemon = TestDaemon::spawn_with(TestDaemonConfig {
+        paths: DaemonPaths::Flags,
+        daemon_binary: None,
+        cli_binary: None,
+        env: vec![
+            (
+                OsString::from("PATH"),
+                std::env::var_os("PATH").unwrap_or_default(),
+            ),
+            (OsString::from("TESSIK_RUNTIME"), OsString::from(&engine)),
+        ],
+    })
+    .await
+    .expect("spawn tessikd");
+
+    // `session.create` may pull an image and wait out the readiness deadline
+    // (180 s by default), far beyond the client's 30 s request deadline.
+    let client = Client::connect(daemon.socket_path())
+        .await
+        .expect("connect typed client")
+        .with_timeout(Duration::from_secs(300));
+
+    let session = create_ready_session(&client, &workspace_path).await;
+
+    // Without a `working_dir` argument, `exec` runs in the setup working
+    // directory, which the fixture config leaves at the `/workspace` default.
+    let pwd: Outcome<ExecData> = client
+        .request(
+            Method::ToolsCall,
+            serde_json::json!({
+                "name": "exec",
+                "session_id": session.session_id,
+                "arguments": {"command": "pwd"},
+            }),
+        )
+        .await
+        .expect("tools.call exec response");
+    let pwd = pwd.into_data().unwrap_or_else(|error| {
+        panic!(
+            "exec `pwd` failed: {}: {}\n{:?}",
+            error.code, error.message, error.data
+        )
+    });
+    assert_eq!(pwd.exit_code, 0, "`pwd` exited nonzero: {pwd:?}");
+    assert_eq!(
+        pwd.stdout, "/workspace\n",
+        "exec did not default to the setup working dir: {pwd:?}"
+    );
+    assert_eq!(pwd.stderr, "", "`pwd` wrote to stderr: {pwd:?}");
+
+    // A nonzero exit is the command's result, not a daemon failure: the call
+    // still answers `ok` and carries both stream tails and the exit status.
+    let failure: Outcome<ExecData> = client
+        .request(
+            Method::ToolsCall,
+            serde_json::json!({
+                "name": "exec",
+                "session_id": session.session_id,
+                "arguments": {
+                    "command": "sh",
+                    "args": ["-c", "printf out; printf err >&2; exit 7"],
+                },
+            }),
+        )
+        .await
+        .expect("tools.call exec response");
+    let failure = failure.into_data().unwrap_or_else(|error| {
+        panic!(
+            "exec of a nonzero command failed: {}: {}\n{:?}",
+            error.code, error.message, error.data
+        )
+    });
+    assert_eq!(
+        failure.exit_code, 7,
+        "exec did not report the command exit status: {failure:?}"
+    );
+    assert_eq!(
+        failure.stdout, "out",
+        "exec stdout is not the command output: {failure:?}"
+    );
+    assert_eq!(
+        failure.stderr, "err",
+        "exec stderr is not the command output: {failure:?}"
+    );
+
+    end_session(&client, session.session_id).await;
 
     // Cache volumes outlive Sessions by design, so the test owns their removal.
     remove_workspace_cache_volumes(&engine, &canonical_workspace);

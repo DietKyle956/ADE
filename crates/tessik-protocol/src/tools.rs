@@ -184,8 +184,18 @@ static TOOLS: LazyLock<[ToolDefinition; TOOL_COUNT]> = LazyLock::new(|| {
             description: "Run a command in the session environment.",
             input_schema: schema(
                 json!({
-                    "command": { "type": "string" },
+                    "command": { "type": "string", "minLength": 1 },
                     "args": { "type": "array", "items": { "type": "string" } },
+                    "working_dir": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Working directory; defaults to the workspace setup working directory.",
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Command deadline in milliseconds.",
+                    },
                 }),
                 &["command"],
             ),
