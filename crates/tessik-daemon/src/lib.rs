@@ -8,6 +8,9 @@
 //! lock file intentionally stays on disk so a later run can reuse it, and the
 //! advisory lock is released when the process exits.
 
+/// Workspace configuration model, loading, and validation.
+pub mod config;
+
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write as _};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
