@@ -25,6 +25,13 @@ pub const DEFAULT_COMMAND_DEADLINE: Duration = Duration::from_secs(30);
 /// Extra time a stop gets beyond its container shutdown timeout.
 const STOP_GRACE: Duration = Duration::from_secs(5);
 
+/// Deadline for an image pull.
+///
+/// A cold pull downloads and unpacks a whole image, which routinely exceeds
+/// the short deadline used for control commands; a fixed small deadline turns
+/// a slow network into a failed Session.
+const PULL_DEADLINE: Duration = Duration::from_secs(600);
+
 /// The engine flavour a [`Runtime`] drives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeKind {
@@ -155,9 +162,14 @@ impl Runtime {
     }
 
     /// Pulls `image` into the runtime's image store.
+    ///
+    /// A cold pull may take minutes, so it gets [`PULL_DEADLINE`] rather than
+    /// the short deadline used for control commands.
     pub async fn pull(&self, image: &str) -> Result<(), RuntimeError> {
         let args = vec!["pull".to_owned(), image.to_owned()];
-        self.checked("pull", &args).await.map(|_| ())
+        command::checked("pull", &self.binary, &args, &self.extra_env, PULL_DEADLINE)
+            .await
+            .map(|_| ())
     }
 
     /// Creates a labeled runtime network.
