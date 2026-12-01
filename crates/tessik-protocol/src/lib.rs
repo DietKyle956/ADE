@@ -11,6 +11,7 @@ pub mod method;
 pub mod outcome;
 pub mod paths;
 pub mod session;
+pub mod spawn;
 pub mod tools;
 pub mod wire;
 
@@ -27,6 +28,7 @@ pub use paths::{
     resolve_socket,
 };
 pub use session::SessionId;
+pub use spawn::{DAEMON_BIN_ENV, DEFAULT_SPAWN_DEADLINE, SpawnOptions, connect_or_spawn};
 pub use tools::{TOOL_COUNT, ToolCallParams, ToolDefinition, find as find_tool, tools};
 pub use wire::{ErrorObject, JSONRPC_VERSION, Request, Response};
 
@@ -36,3 +38,5 @@ pub const CONTRACT_SEMVER: &str = env!("CARGO_PKG_VERSION");
 pub const PROTOCOL_MAJOR: u32 = 1;
 /// Oldest client major version the daemon accepts.
 pub const MIN_CLIENT_MAJOR: u32 = 1;
+/// Process exit status a daemon uses when another daemon owns the instance lock.
+pub const EXIT_ALREADY_RUNNING: i32 = 75;
