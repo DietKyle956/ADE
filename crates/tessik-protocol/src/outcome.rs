@@ -16,6 +16,9 @@ pub const UNKNOWN_TOOL: &str = "unknown_tool";
 /// Stable tool error code for a call naming a Session that does not exist.
 pub const UNKNOWN_SESSION: &str = "unknown_session";
 
+/// Stable tool error code for a Session whose Workspace config is invalid.
+pub const INVALID_CONFIG: &str = "invalid_config";
+
 /// A domain failure carried by the `error` envelope.
 ///
 /// The code is a stable string rather than an enum so a client built against
