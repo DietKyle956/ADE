@@ -4,8 +4,12 @@
 //! `tessik-fake-runtime` child process at it with three environment variables:
 //! the state directory, the append-only JSONL trace, and the optional scenario
 //! file. Every public invocation the fake handles is recorded in the trace, so
-//! driver tests can assert on the exact argv the driver emitted. The fake
-//! itself is a black box; nothing here reaches into its internal functions.
+//! driver tests can assert on the exact argv the driver emitted. A started
+//! container's declared ports are held by a hidden helper that keeps a bare TCP
+//! connect working and answers a minimal HTTP/1.1 request: `200 OK` by default,
+//! or the status named by the `http_status` scenario key for that container, so
+//! a health probe can be made to fail while the holder runs. The fake itself is
+//! a black box; nothing here reaches into its internal functions.
 
 use std::ffi::OsString;
 use std::fs;

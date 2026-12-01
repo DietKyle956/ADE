@@ -35,20 +35,7 @@ pub(crate) async fn wait_until_ready(services: &mut [ServiceRun], readiness_time
             if run.ready {
                 continue;
             }
-            let Some(port) = run.readiness_port else {
-                run.ready = true;
-                run.last_error = None;
-                continue;
-            };
-            let Some(host_port) = run.host_ports.get(&port).copied() else {
-                all_ready = false;
-                run.last_error = Some(format!(
-                    "service `{}` published no host port for {port}/tcp",
-                    run.service.name
-                ));
-                continue;
-            };
-            match probe(host_port).await {
+            match probe_run(run).await {
                 Ok(()) => {
                     run.ready = true;
                     run.last_error = None;
@@ -99,8 +86,25 @@ pub(crate) async fn report_exited(runtime: &Runtime, services: &mut [ServiceRun]
     }
 }
 
+/// Probes one Service once, reporting whether it is ready.
+///
+/// A Service with no probe port is ready as soon as its container started. A
+/// declared probe port the container did not publish counts as a failed probe.
+pub(crate) async fn probe_run(run: &ServiceRun) -> Result<(), String> {
+    let Some(port) = run.readiness_port else {
+        return Ok(());
+    };
+    let Some(host_port) = run.host_ports.get(&port).copied() else {
+        return Err(format!(
+            "service `{}` published no host port for {port}/tcp",
+            run.service.name
+        ));
+    };
+    probe(host_port).await
+}
+
 /// Reports whether a loopback connection to `host_port` succeeds.
-async fn probe(host_port: u16) -> Result<(), String> {
+pub(crate) async fn probe(host_port: u16) -> Result<(), String> {
     let address = (Ipv4Addr::LOCALHOST, host_port);
     match timeout(CONNECT_TIMEOUT, TcpStream::connect(address)).await {
         Ok(Ok(_stream)) => Ok(()),

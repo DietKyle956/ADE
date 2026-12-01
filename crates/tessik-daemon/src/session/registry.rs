@@ -10,8 +10,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use tessik_protocol::{ServiceStatus, SessionId};
+use tessik_protocol::{ServiceStatus, SessionId, SessionState};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::task::JoinHandle;
 
 /// Session-scoped runtime resources a Session created, recorded as each one
 /// appears.
@@ -48,8 +49,15 @@ pub(crate) struct EntryState {
     pub(crate) phase: Phase,
     /// Resources created so far.
     pub(crate) resources: Resources,
-    /// Service statuses captured at the end of provisioning.
+    /// Service statuses, kept current by the background supervisors.
     pub(crate) services: Vec<ServiceStatus>,
+    /// Session-wide state as last published by provisioning or supervision.
+    ///
+    /// F3 exposes no read method (`session.get` is F4), so this stays in the
+    /// registry rather than on the wire after create: it keeps the live state
+    /// accurate for F4's read path, while F3 surfaces a supervision failure as
+    /// a `failed` Service in `session.end`.
+    pub(crate) session_state: SessionState,
 }
 
 /// One registered Session.
@@ -61,6 +69,8 @@ pub(crate) struct Entry {
     pub(crate) name: Option<String>,
     state: Arc<AsyncMutex<EntryState>>,
     ended: AtomicBool,
+    /// Background health supervision tasks, one per Service.
+    supervisors: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl Entry {
@@ -73,8 +83,12 @@ impl Entry {
                 phase: Phase::Provisioning,
                 resources: Resources::default(),
                 services: Vec::new(),
+                // A Session that has not published a live state is never
+                // reported as ready; the first result replaces this value.
+                session_state: SessionState::Degraded,
             })),
             ended: AtomicBool::new(false),
+            supervisors: Mutex::new(Vec::new()),
         }
     }
 
@@ -95,6 +109,46 @@ impl Entry {
     /// Reports whether the Session has ended.
     pub(crate) fn is_ended(&self) -> bool {
         self.ended.load(Ordering::SeqCst)
+    }
+
+    /// Records the background supervision tasks watching this Session.
+    ///
+    /// Called once, after a Session becomes live and its Service statuses are
+    /// published. The tasks stop themselves when they see [`Entry::is_ended`].
+    pub(crate) fn set_supervisors(&self, handles: Vec<JoinHandle<()>>) {
+        let mut slot = self.supervisor_slot();
+        // `end` may have run between create publishing its statuses and this
+        // call. Holding the slot while checking closes the race: either `end`
+        // aborts these handles after we release it, or we see the ended entry
+        // and abort them here.
+        if self.is_ended() {
+            drop(slot);
+            for handle in handles {
+                handle.abort();
+            }
+            return;
+        }
+        slot.extend(handles);
+    }
+
+    /// Aborts every supervision task, leaving the recorded statuses in place.
+    ///
+    /// Teardown calls this before touching any container so no supervisor can
+    /// observe or fight a resource being removed.
+    pub(crate) fn abort_supervisors(&self) {
+        let mut slot = self.supervisor_slot();
+        let handles = std::mem::take(&mut *slot);
+        drop(slot);
+        for handle in handles {
+            handle.abort();
+        }
+    }
+
+    /// Locks the supervision-task slot, recovering from a poisoned lock.
+    fn supervisor_slot(&self) -> MutexGuard<'_, Vec<JoinHandle<()>>> {
+        self.supervisors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
