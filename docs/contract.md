@@ -196,8 +196,9 @@ It then performs these steps in order:
 
 1. Detect the container runtime. No usable runtime is `runtime_unavailable`.
 2. Create a private network for the Session, one labelled container per
-   declared Service, the Workspace mount, and one named volume per declared
-   cache directory.
+   declared Service, the Workspace mount, and the cache volumes for declared
+   cache directories. Cache volumes are workspace-scoped and keyed by setup
+   inputs, not by Session, and creating them is idempotent across Sessions.
 3. Start the app Service's container; it must be running before setup can
    execute.
 4. Run the Setup command in the app container, appending its output to the app
@@ -211,7 +212,7 @@ The app container starts first because setup runs inside it; the remaining
 Services start in declaration order.
 
 The Workspace is bind-mounted read-write at `/workspace` on the app Service
-only. Each declared cache directory gets one named volume.
+only. Each declared cache directory is backed by one named cache volume.
 
 The readiness deadline defaults to 180 seconds and is overridden by
 `TESSIK_READINESS_TIMEOUT_MS`, in milliseconds.
@@ -241,6 +242,23 @@ A Session that reaches ready returns `ok`; an expired deadline returns
 Per-Service full logs are kept in the data directory at
 `sessions/<session_id>/logs/<service>.log`.
 
+### Setup caching
+
+Setup results are cached per Workspace and reused across Sessions. The cache
+key is derived from the resolved (canonical) Workspace path, the app Service
+image, the Setup command and working directory, and the contents of every
+declared lockfile; a missing lockfile is itself a distinct state.
+
+The cache volumes are labelled `dev.tessik.workspace` and
+`dev.tessik.cache-key`, and they survive `session.end`. A later Session that
+resolves to the same key skips the Setup command, while a changed, newly
+present, or newly missing lockfile produces a different key and reruns setup.
+
+Completion is recorded only after the Setup command exits zero, so a failed
+setup leaves no completion marker and the next Session reruns. A completion
+marker whose cache volume is missing is discarded, and setup reruns. On a
+rerun, setup output still lands in the app Service log exactly as before.
+
 ## session.end
 
 `session.end` releases one Session. Params:
@@ -250,8 +268,9 @@ Per-Service full logs are kept in the data directory at
 ```
 
 `session_id` is required and is a UUID string. `session.end` removes the
-labelled containers, the Session network, and the Session volumes, keeps the
-captured logs, and answers `ok` with `state` ended. For an id this daemon never
+labelled containers and the Session network, keeps the captured logs, and
+answers `ok` with `state` ended. It never removes workspace cache volumes,
+which are workspace-scoped and outlive the Session. For an id this daemon never
 knew, the result omits `workspace` and `name`, and its `services` array is
 empty:
 
