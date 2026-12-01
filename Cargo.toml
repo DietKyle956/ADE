@@ -17,6 +17,9 @@ tessik-protocol = { path = "crates/tessik-protocol" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "signal", "time", "process", "sync", "fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_path_to_error = "0.1"
+toml = "0.8"
+url = "2"
 thiserror = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 tracing = "0.1"

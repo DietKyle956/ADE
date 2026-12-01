@@ -291,20 +291,44 @@ async fn known_session_tool_requires_a_uuid_session_id() {
 }
 
 #[tokio::test]
-async fn session_create_without_a_session_returns_not_implemented() {
+async fn session_create_without_workspace_is_invalid_params() {
+    let (daemon, client) = spawn_with_client().await;
+
+    assert_invalid_params(&client, json!({"name": "session_create", "arguments": {}})).await;
+
+    client.close().await;
+    daemon
+        .shutdown()
+        .await
+        .expect("daemon should shut down cleanly");
+}
+
+#[tokio::test]
+async fn session_create_with_relative_workspace_returns_invalid_config() {
     let (daemon, client) = spawn_with_client().await;
 
     let outcome = client
         .request::<Value>(
             Method::ToolsCall,
-            json!({"name": "session_create", "arguments": {}}),
+            json!({"name": "session_create", "arguments": {"workspace": "relative/ws"}}),
         )
         .await
         .expect("a well-formed tools.call should answer with an envelope");
-    let error = assert_error_envelope(&outcome, "not_implemented");
+    let error = assert_error_envelope(&outcome, "invalid_config");
+    let data = error
+        .data
+        .as_ref()
+        .unwrap_or_else(|| panic!("invalid_config should carry detail: {error:?}"));
+    assert_eq!(
+        data.get("field").and_then(Value::as_str),
+        Some("workspace"),
+        "a relative workspace should be located at workspace: {data:?}"
+    );
     assert!(
-        error.message.contains("session_create"),
-        "not_implemented should name the tool: {error:?}"
+        data.get("detail")
+            .and_then(Value::as_str)
+            .is_some_and(|detail| !detail.is_empty()),
+        "invalid_config should explain itself: {data:?}"
     );
 
     client.close().await;
@@ -392,6 +416,19 @@ async fn every_contract_method_is_routed() {
                     error.code,
                     ErrorCode::InvalidParams,
                     "tools.call with empty params should be invalid params: {error:?}"
+                );
+            }
+            Method::SessionCreate | Method::SessionEnd => {
+                let error = client
+                    .request::<Value>(method, json!({}))
+                    .await
+                    .expect_err(
+                        "session lifecycle methods with empty params should fail on the protocol channel",
+                    );
+                assert_eq!(
+                    error.code,
+                    ErrorCode::InvalidParams,
+                    "{method} with empty params should be invalid params: {error:?}"
                 );
             }
             other => {
