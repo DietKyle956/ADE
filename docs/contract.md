@@ -202,8 +202,10 @@ It then performs these steps in order:
 3. Start the app Service's container; it must be running before setup can
    execute.
 4. Run the Setup command in the app container, appending its output to the app
-   Service's captured log. A nonzero exit is `setup_failed`, and everything
-   the attempt created is removed.
+   Service's captured log. A nonzero exit is `setup_failed`: the attempt's
+   containers and the Session network are removed, while workspace cache
+   volumes are retained and no completion marker is recorded, so the next
+   Session reruns setup.
 5. Start the remaining Services in declaration order.
 6. TCP-probe each Service's readiness port until every Service is ready or the
    readiness deadline expires.
@@ -246,16 +248,21 @@ Per-Service full logs are kept in the data directory at
 
 Setup results are cached per Workspace and reused across Sessions. The cache
 key is derived from the resolved (canonical) Workspace path, the app Service
-image, the Setup command and working directory, and the contents of every
-declared lockfile; a missing lockfile is itself a distinct state.
+image, the Setup command and working directory, and the path and contents of
+every declared lockfile; a missing lockfile is itself a distinct state.
+Renaming a lockfile or changing its contents therefore produces a different
+key.
 
 The cache volumes are labelled `dev.tessik.workspace` and
 `dev.tessik.cache-key`, and they survive `session.end`. A later Session that
 resolves to the same key skips the Setup command, while a changed, newly
 present, or newly missing lockfile produces a different key and reruns setup.
+Volumes and completion markers for superseded keys are not garbage-collected
+in this build.
 
 Completion is recorded only after the Setup command exits zero, so a failed
-setup leaves no completion marker and the next Session reruns. A completion
+setup leaves no completion marker and the next Session reruns. Completion
+markers live under the daemon data directory, keyed by cache key. A completion
 marker whose cache volume is missing is discarded, and setup reruns. On a
 rerun, setup output still lands in the app Service log exactly as before.
 
@@ -291,7 +298,7 @@ Repeating the call, or ending an id this daemon does not know, also answers
 | `invalid_config` | `{"field":"<path>","detail":"<rule>"}` | The Workspace path or `tessik.toml` failed validation; no runtime command ran. |
 | `runtime_unavailable` | `{"candidates":["<name>"],"remedy":"<action>"}` or `{"detail":"<reason>"}` | No usable container runtime was found, or a runtime operation failed outside provisioning. |
 | `provision_failed` | `{"session_id":"<uuid>","step":"<operation>","service":"<name>","detail":"<reason>"}` | A Session resource could not be created; `service` is present when one Service was involved. |
-| `setup_failed` | `{"session_id":"<uuid>","exit_code":<integer>,"stderr_tail":"<text>"}` | The Setup command exited nonzero; everything the attempt created is removed. |
+| `setup_failed` | `{"session_id":"<uuid>","exit_code":<integer>,"stderr_tail":"<text>"}` | The Setup command exited nonzero; the attempt's containers and the Session network are removed, workspace cache volumes are retained, and no completion marker is recorded, so the next Session reruns setup. |
 
 `invalid_config`:
 
