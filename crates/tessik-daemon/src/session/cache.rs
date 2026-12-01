@@ -37,7 +37,7 @@ pub(crate) struct CacheVolume {
 }
 
 /// The identity of a Workspace's setup result.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct SetupCache {
     /// Lowercase hex digest of every input that shapes setup.
     key: String,

@@ -203,7 +203,10 @@ static TOOLS: LazyLock<[ToolDefinition; TOOL_COUNT]> = LazyLock::new(|| {
         ToolDefinition {
             name: "service_restart",
             description: "Restart a named session service.",
-            input_schema: schema(json!({ "service": { "type": "string" } }), &["service"]),
+            input_schema: schema(
+                json!({ "service": { "type": "string", "minLength": 1 } }),
+                &["service"],
+            ),
         },
     ]
 });

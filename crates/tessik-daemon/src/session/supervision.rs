@@ -54,7 +54,7 @@ const READINESS_POLL: Duration = Duration::from_millis(50);
 /// How often readiness checks whether the container exited underneath it.
 const READINESS_EXIT_CHECK: Duration = Duration::from_millis(500);
 /// Grace period granted to a health-failed container while stopping it.
-const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Daemon-wide supervision settings, read once when [`super::Sessions`] is built.
 #[derive(Debug, Clone, Copy)]
@@ -118,20 +118,45 @@ pub(crate) fn spawn(
     log_dir: PathBuf,
     settings: SupervisionSettings,
     readiness_timeout: Duration,
-) -> Vec<JoinHandle<()>> {
+) -> Vec<(String, JoinHandle<()>)> {
     runs.into_iter()
         .filter(|run| !run.failed)
         .map(|run| {
-            tokio::spawn(supervise(
+            let service = run.service.name.clone();
+            let handle = spawn_one(
                 Arc::clone(&runtime),
                 Arc::clone(&entry),
                 run,
                 log_dir.clone(),
                 settings,
                 readiness_timeout,
-            ))
+            );
+            (service, handle)
         })
         .collect()
+}
+
+/// Spawns the supervision task for one Service.
+///
+/// `service_restart` uses this to replace exactly the supervisor whose
+/// Service it restarted, without disturbing the tasks watching every other
+/// Service.
+pub(crate) fn spawn_one(
+    runtime: Arc<Runtime>,
+    entry: Arc<Entry>,
+    run: ServiceRun,
+    log_dir: PathBuf,
+    settings: SupervisionSettings,
+    readiness_timeout: Duration,
+) -> JoinHandle<()> {
+    tokio::spawn(supervise(
+        runtime,
+        entry,
+        run,
+        log_dir,
+        settings,
+        readiness_timeout,
+    ))
 }
 
 /// Why a Service is being restarted.
@@ -175,7 +200,8 @@ async fn supervise(
         .health_interval
         .unwrap_or(configured)
         .max(Duration::from_millis(1));
-    let mut restart_count: u32 = 0;
+    // A restarted Service keeps the count its previous supervisor published.
+    let mut restart_count: u32 = run.restart_count;
     let mut restarts: Vec<Instant> = Vec::new();
     let mut last_error: Option<String> = run.last_error.clone();
 
@@ -281,6 +307,7 @@ async fn supervise(
         // lands while the start is still running must already observe the
         // crash and the incremented count rather than the status from create.
         restart_count += 1;
+        run.restart_count = restart_count;
         restarts.push(Instant::now());
         run.ready = false;
         run.failed = false;
@@ -525,7 +552,7 @@ async fn publish(
 }
 
 /// Derives a Session's state from its Services.
-fn session_state_of(services: &[ServiceStatus]) -> SessionState {
+pub(crate) fn session_state_of(services: &[ServiceStatus]) -> SessionState {
     if services
         .iter()
         .any(|service| service.state == ServiceState::Failed)

@@ -337,17 +337,84 @@ failed is still reported `failed`, and every other Service is reported
 Repeating the call, or ending an id this daemon does not know, also answers
 `ok` with `state` ended.
 
+## service_restart
+
+`service_restart` stops, removes, recreates, and starts one named Service of
+an existing Session, then waits for that Service to become ready. Params:
+
+```json
+{"service":"app","session_id":"7d4c3b2a-9f8e-4d6c-b5a4-132435465768"}
+```
+
+`service` is required and is a non-empty string naming a declared Service.
+`session_id` is required and is a UUID string, as with `session.end`. An
+unknown key, a missing or non-string `service`, or an empty `service` is a
+domain `invalid_arguments` error naming the argument:
+
+```json
+{"status":"error","error":{"code":"invalid_arguments","message":"invalid argument `service`: must not be empty","data":{"argument":"service","detail":"must not be empty"}}}
+```
+
+A `service` that names no Service the Session declares is
+`service_not_found`:
+
+```json
+{"status":"error","error":{"code":"service_not_found","message":"service `cache` is not declared in this session","data":{"session_id":"7d4c3b2a-9f8e-4d6c-b5a4-132435465768","service":"cache"}}}
+```
+
+A Session that is not live (still provisioning or already failed) answers
+`provision_failed` with `{"session_id":"<uuid>","step":"lifecycle","detail":"session is not live"}`:
+
+```json
+{"status":"error","error":{"code":"provision_failed","message":"restart failed for session 7d4c3b2a-9f8e-4d6c-b5a4-132435465768: session is not live","data":{"session_id":"7d4c3b2a-9f8e-4d6c-b5a4-132435465768","step":"lifecycle","detail":"session is not live"}}}
+```
+
+If the Workspace's lockfile cannot be read while resolving the setup cache
+key, the Service is left `failed` and the call answers `invalid_config` with
+the same `{"field":"<path>","detail":"<rule>"}` data as `session.create`.
+
+A completed restart answers `ok`. Its `data` is the named Service's updated
+`ServiceStatus`, with the same fields and meanings documented under
+[session.create](#sessioncreate):
+
+```json
+{"status":"ok","data":{"name":"app","role":"app","state":"ready","endpoint":"http://127.0.0.1:32768","restart_count":0,"log_tail":"ready in 412 ms\n"}}
+```
+
+Only the named Service is stopped, removed, recreated, and started; every
+other Service is left untouched. Readiness uses the same deadline and
+`TESSIK_READINESS_TIMEOUT_MS` override as `session.create`; an expired
+deadline answers `degraded` with that same Service status: `starting` with
+`last_error` when the container is still running, or `failed` with
+`last_error` when it exited before becoming ready.
+
+Restarting a backing Service never reruns setup. Restarting the app Service
+reruns setup only when the setup cache key changed (for example a lockfile
+edit): the app container is re-provisioned against the new key's cache
+volumes and the Setup command runs again before readiness. An unchanged key
+restarts the app Service without rerunning setup.
+
+The `restart_count` observed by supervision is preserved across a manual
+restart. A runtime failure during the restart is `provision_failed`, with the
+`session_id`, `step`, `service`, and `detail` data documented in
+[Session errors](#session-errors), and leaves the Service `failed` with the
+Session `degraded`. A setup rerun that exits nonzero is `setup_failed`, with
+the `session_id`, `exit_code`, and `stderr_tail` data documented there.
+
 ## Session errors
 
-`session.create` and `session.end` answer these domain error codes. The
-`message` strings are illustrative.
+`session.create`, `session.end`, and `service_restart` answer these domain
+error codes. `service_restart` also validates its arguments: a rejected
+argument is `invalid_arguments` with `{"argument":"<name>","detail":"<rule>"}`
+and no restart runs. The `message` strings are illustrative.
 
 | Stable code | `data` | Meaning |
 | --- | --- | --- |
 | `invalid_config` | `{"field":"<path>","detail":"<rule>"}` | The Workspace path or `tessik.toml` failed validation; no runtime command ran. |
 | `runtime_unavailable` | `{"candidates":["<name>"],"remedy":"<action>"}` or `{"detail":"<reason>"}` | No usable container runtime was found, or a runtime operation failed outside provisioning. |
-| `provision_failed` | `{"session_id":"<uuid>","step":"<operation>","service":"<name>","detail":"<reason>"}` | A Session resource could not be created; `service` is present when one Service was involved. |
+| `provision_failed` | `{"session_id":"<uuid>","step":"<operation>","service":"<name>","detail":"<reason>"}` | A Session resource could not be created, or a `service_restart` failed at runtime; `service` is present when one Service was involved. |
 | `setup_failed` | `{"session_id":"<uuid>","exit_code":<integer>,"stderr_tail":"<text>"}` | The Setup command exited nonzero; the attempt's containers and the Session network are removed, workspace cache volumes are retained, and no completion marker is recorded, so the next Session reruns setup. |
+| `service_not_found` | `{"session_id":"<uuid>","service":"<name>"}` | `service_restart` named a Service that the Session does not declare; the Session is unchanged. |
 
 `invalid_config`:
 
@@ -424,7 +491,7 @@ negotiated connection, one line each:
 
 ```json
 {"jsonrpc":"2.0","id":6,"method":"tools.list","params":{}}
-{"jsonrpc":"2.0","id":6,"result":{"status":"ok","data":{"tools":[{"name":"session_create","description":"Provision an Environment for a Workspace and return the ready Session.","input_schema":{"type":"object","properties":{"workspace":{"type":"string","description":"Absolute Workspace path."},"name":{"type":"string","description":"Optional session label."}},"required":["workspace"],"additionalProperties":false}},{"name":"session_end","description":"End a session and release its resources.","input_schema":{"type":"object","properties":{"session_id":{"type":"string","format":"uuid"}},"required":["session_id"],"additionalProperties":false}},{"name":"session_get","description":"Read the current state of a session.","input_schema":{"type":"object","properties":{"session_id":{"type":"string","format":"uuid"}},"required":["session_id"],"additionalProperties":false}},{"name":"navigate","description":"Navigate the session to a URL.","input_schema":{"type":"object","properties":{"url":{"type":"string","format":"uri"}},"required":["url"],"additionalProperties":false}},{"name":"click","description":"Click the element identified by a stable accessibility ref from a snapshot.","input_schema":{"type":"object","properties":{"ref":{"type":"string","description":"Stable accessibility ref from a snapshot."}},"required":["ref"],"additionalProperties":false}},{"name":"type","description":"Type text into the element identified by a stable accessibility ref from a snapshot.","input_schema":{"type":"object","properties":{"ref":{"type":"string","description":"Stable accessibility ref from a snapshot."},"text":{"type":"string","description":"Text to type."}},"required":["ref","text"],"additionalProperties":false}},{"name":"press","description":"Press a single key or key combination.","input_schema":{"type":"object","properties":{"key":{"type":"string","description":"Key name, e.g. Enter."}},"required":["key"],"additionalProperties":false}},{"name":"wait","description":"Wait until the element with a stable accessibility ref reaches the expected state.","input_schema":{"type":"object","properties":{"ref":{"type":"string","description":"Stable accessibility ref from a snapshot."},"state":{"type":"string","description":"Expected state, e.g. visible."}},"required":["ref","state"],"additionalProperties":false}},{"name":"snapshot","description":"Capture a snapshot of the current page state.","input_schema":{"type":"object","properties":{"name":{"type":"string","description":"Optional snapshot label."}},"required":[],"additionalProperties":false}},{"name":"report","description":"Return the accumulated Evidence Bundle and create a Checkpoint.","input_schema":{"type":"object","properties":{},"required":[],"additionalProperties":false}},{"name":"artifact_get","description":"Fetch an artifact by identifier.","input_schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}},{"name":"exec","description":"Run a command in the session environment.","input_schema":{"type":"object","properties":{"command":{"type":"string"},"args":{"type":"array","items":{"type":"string"}}},"required":["command"],"additionalProperties":false}},{"name":"service_restart","description":"Restart a named session service.","input_schema":{"type":"object","properties":{"service":{"type":"string"}},"required":["service"],"additionalProperties":false}}]}}}
+{"jsonrpc":"2.0","id":6,"result":{"status":"ok","data":{"tools":[{"name":"session_create","description":"Provision an Environment for a Workspace and return the ready Session.","input_schema":{"type":"object","properties":{"workspace":{"type":"string","description":"Absolute Workspace path."},"name":{"type":"string","description":"Optional session label."}},"required":["workspace"],"additionalProperties":false}},{"name":"session_end","description":"End a session and release its resources.","input_schema":{"type":"object","properties":{"session_id":{"type":"string","format":"uuid"}},"required":["session_id"],"additionalProperties":false}},{"name":"session_get","description":"Read the current state of a session.","input_schema":{"type":"object","properties":{"session_id":{"type":"string","format":"uuid"}},"required":["session_id"],"additionalProperties":false}},{"name":"navigate","description":"Navigate the session to a URL.","input_schema":{"type":"object","properties":{"url":{"type":"string","format":"uri"}},"required":["url"],"additionalProperties":false}},{"name":"click","description":"Click the element identified by a stable accessibility ref from a snapshot.","input_schema":{"type":"object","properties":{"ref":{"type":"string","description":"Stable accessibility ref from a snapshot."}},"required":["ref"],"additionalProperties":false}},{"name":"type","description":"Type text into the element identified by a stable accessibility ref from a snapshot.","input_schema":{"type":"object","properties":{"ref":{"type":"string","description":"Stable accessibility ref from a snapshot."},"text":{"type":"string","description":"Text to type."}},"required":["ref","text"],"additionalProperties":false}},{"name":"press","description":"Press a single key or key combination.","input_schema":{"type":"object","properties":{"key":{"type":"string","description":"Key name, e.g. Enter."}},"required":["key"],"additionalProperties":false}},{"name":"wait","description":"Wait until the element with a stable accessibility ref reaches the expected state.","input_schema":{"type":"object","properties":{"ref":{"type":"string","description":"Stable accessibility ref from a snapshot."},"state":{"type":"string","description":"Expected state, e.g. visible."}},"required":["ref","state"],"additionalProperties":false}},{"name":"snapshot","description":"Capture a snapshot of the current page state.","input_schema":{"type":"object","properties":{"name":{"type":"string","description":"Optional snapshot label."}},"required":[],"additionalProperties":false}},{"name":"report","description":"Return the accumulated Evidence Bundle and create a Checkpoint.","input_schema":{"type":"object","properties":{},"required":[],"additionalProperties":false}},{"name":"artifact_get","description":"Fetch an artifact by identifier.","input_schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}},{"name":"exec","description":"Run a command in the session environment.","input_schema":{"type":"object","properties":{"command":{"type":"string"},"args":{"type":"array","items":{"type":"string"}}},"required":["command"],"additionalProperties":false}},{"name":"service_restart","description":"Restart a named session service.","input_schema":{"type":"object","properties":{"service":{"type":"string","minLength":1}},"required":["service"],"additionalProperties":false}}]}}}
 ```
 
 ## tools.call
@@ -447,6 +514,10 @@ params shape (invalid_params protocol error)
   -> unknown Session for every other Tool (unknown_session domain error)
   -> exec argument validation (invalid_arguments domain error)
   -> exec in the app container (ok result, or exec_failed domain error)
+  -> service_restart argument validation (invalid_arguments domain error)
+  -> service_restart on the named Service (ok or degraded result, or a
+     service_not_found, invalid_config, provision_failed, or setup_failed
+     domain error)
   -> known Tool whose Feature has not landed (not_implemented domain error)
 ```
 
@@ -464,11 +535,14 @@ params shape (invalid_params protocol error)
   `arguments` and runs the `session.create` handler. `session_end` runs the
   `session.end` handler. Both answer the Session envelope. `exec` validates
   its arguments and runs the command in the app container, as described in
-  [exec](#exec).
+  [exec](#exec). `service_restart` validates its arguments, requires the named
+  Service to exist, and runs the restart, as described in
+  [service_restart](#service_restart).
 - Unknown Session: every other Tool requires a Session this daemon owns. A
   valid UUID that no daemon owns returns `unknown_session`.
 - Known Tool whose Feature has not landed: once the Session exists, every
-  remaining Session-taking Tool other than `exec` returns `not_implemented`.
+  remaining Session-taking Tool other than `exec` and `service_restart`
+  returns `not_implemented`.
 
 Examples on a negotiated connection. An unknown Tool is named back in the
 error data:
@@ -595,8 +669,8 @@ as a request, both malformed JSON and valid JSON that is not a request produce
 ### Domain errors
 
 Domain failures use the `error` envelope in `result`. They are never delivered
-on the protocol error channel. Nine stable codes are defined and emitted in
-this build: the four Session codes in [Session errors](#session-errors) and
+on the protocol error channel. Ten stable codes are defined and emitted in
+this build: the five Session codes in [Session errors](#session-errors) and
 these five:
 
 | Stable code | `data` | Meaning |
