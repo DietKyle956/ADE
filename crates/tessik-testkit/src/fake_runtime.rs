@@ -199,23 +199,16 @@ impl FakeRuntime {
     /// `&["cleanup"]`, or an explicit leading `control`; the word is added
     /// only when it is not already the first argument.
     pub fn control(&self, args: &[&str]) -> Result<Output, TestkitError> {
-        let mut command = Command::new(&self.binary);
-        if args.first() != Some(&"control") {
-            command.arg("control");
-        }
-        command
-            .args(args)
-            .env_clear()
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        for (key, value) in self.env() {
-            command.env(key, value);
-        }
-        command.output().map_err(|source| TestkitError::Spawn {
-            name: format!("{FAKE_RUNTIME_BINARY} control"),
-            source,
-        })
+        let word = "control";
+        let argv = if args.first() == Some(&word) {
+            args.to_vec()
+        } else {
+            let mut argv = Vec::with_capacity(args.len() + 1);
+            argv.push(word);
+            argv.extend_from_slice(args);
+            argv
+        };
+        self.spawn(&argv)
     }
 
     /// Runs the fake runtime binary with `args` as a black-box CLI invocation.
@@ -225,6 +218,15 @@ impl FakeRuntime {
     /// state root: for example `&["rm", "-f", container]` removes a container
     /// the way an operator would, and the invocation is traced normally.
     pub fn run(&self, args: &[&str]) -> Result<Output, TestkitError> {
+        self.spawn(args)
+    }
+
+    /// Runs the fake runtime binary with the final `args` against this root.
+    ///
+    /// The child inherits none of the test process environment; it sees only
+    /// the three pairs from [`FakeRuntime::env`], a null stdin, and captured
+    /// stdout and stderr.
+    fn spawn(&self, args: &[&str]) -> Result<Output, TestkitError> {
         let mut command = Command::new(&self.binary);
         command
             .args(args)

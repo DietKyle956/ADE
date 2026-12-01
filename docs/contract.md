@@ -400,9 +400,9 @@ An empty required list means the Tool accepts no arguments; `arguments` is
 still required by `tools.call` and is then `{}`. `session_create` requires an
 absolute `workspace` path and accepts an optional `name` string; `snapshot`
 accepts an optional `name` string; and `exec` requires a non-empty `command`
-and accepts an optional `args` array of strings, an optional `working_dir`
-string, and an optional positive-integer `timeout_ms`. Every schema sets
-`"additionalProperties": false`.
+and accepts an optional `args` array of strings, an optional non-empty
+`working_dir` string, and an optional positive-integer `timeout_ms`. Every
+schema sets `"additionalProperties": false`.
 
 One catalog entry on the wire:
 
@@ -520,16 +520,16 @@ Session-taking Tool invoked through `tools.call`, so `session_id` is required.
 | --- | --- | --- | --- |
 | `command` | string | yes | The command to run; must be non-empty. |
 | `args` | array of strings | no | Arguments passed after `command`; defaults to `[]`. |
-| `working_dir` | string | no | Directory inside the app container; defaults to the Workspace's Setup working directory. |
+| `working_dir` | string | no | Directory inside the app container; must be non-empty when given; defaults to the Workspace's Setup working directory. |
 | `timeout_ms` | integer | no | Deadline in milliseconds; must be positive; defaults to 120000. |
 
-After the Session lookup, `exec` validates its arguments in the order
-`command`, `args`, `working_dir`, `timeout_ms`, and the first failure wins. A
-missing, non-string, or empty `command`; a non-array `args` or any non-string
-element; a non-string `working_dir`; or a non-integer, zero, or negative
-`timeout_ms` is a domain `invalid_arguments` error naming the argument and the
-rule. An argument name outside the four above is also `invalid_arguments`. No
-command runs.
+After the Session lookup, `exec` validates its arguments. An argument name
+outside the four above is rejected first and is `invalid_arguments`. The
+remaining checks run in the order `command`, `args`, `working_dir`,
+`timeout_ms`, and the first failure wins. A missing, non-string, or empty
+`command`; a non-array `args` or any non-string element; a non-string or empty
+`working_dir`; or a non-integer, zero, or negative `timeout_ms` is a domain
+`invalid_arguments` error naming the argument and the rule. No command runs.
 
 The command executes in the app container. `working_dir` is resolved inside
 that container and defaults to the Setup working directory recorded for the
@@ -544,9 +544,11 @@ still `ok`; the exit code is carried in the data:
 ```
 
 - `exit_code` is the process exit code.
-- `stdout` and `stderr` are the last 4096 bytes of each stream, clipped on a
-  UTF-8 boundary. A clipped stream is prefixed with `[truncated N bytes]\n`,
-  where N is the number of leading bytes dropped.
+- `stdout` and `stderr` carry at most 4096 bytes of each stream. A longer
+  stream is cut near its end, and the cut is moved back to a UTF-8 character
+  boundary, so a clipped tail may carry up to three extra bytes. The clipped
+  stream is prefixed with `[truncated N bytes]\n`, where N is the number of
+  leading bytes dropped.
 
 An argument that fails the rules above is a domain `invalid_arguments` error;
 no command runs:

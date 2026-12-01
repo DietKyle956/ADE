@@ -147,6 +147,14 @@ impl ExecArgumentError {
             detail: detail.into(),
         }
     }
+
+    /// Returns the error data carried by an `invalid_arguments` domain failure.
+    pub fn data(&self) -> Value {
+        serde_json::json!({
+            "argument": self.argument,
+            "detail": self.detail,
+        })
+    }
 }
 
 impl fmt::Display for ExecArgumentError {
@@ -293,6 +301,15 @@ mod tests {
     #[test]
     fn empty_command_is_rejected() {
         rejected(json!({"command": ""}), "command", "must not be empty");
+    }
+
+    #[test]
+    fn argument_error_data_names_the_argument_and_detail() {
+        let error = rejected(json!({"command": ""}), "command", "must not be empty");
+        assert_eq!(
+            error.data(),
+            json!({"argument": "command", "detail": "must not be empty"})
+        );
     }
 
     #[test]

@@ -11,14 +11,12 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use serde_json::json;
-use tessik_protocol::{
-    EXEC_FAILED, ExecData, ExecParams, Outcome, SessionId, ToolError, UNKNOWN_SESSION,
-};
+use tessik_protocol::{EXEC_FAILED, ExecData, ExecParams, Outcome, SessionId, ToolError};
 
 use crate::runtime::ContainerStatus;
 
-use super::Sessions;
 use super::registry::Phase;
+use super::{Sessions, unknown_session};
 
 impl Sessions {
     /// Runs one command inside a Session's app container.
@@ -36,7 +34,7 @@ impl Sessions {
 
         // Read the target under the lifecycle lock, then drop it: a long
         // command must not keep `session.end` waiting on the entry.
-        let (app_container, default_working_dir) = {
+        let exec_target = {
             let state = entry.lock().await;
             match state.phase {
                 Phase::Ended => return Outcome::error(unknown_session(session_id)),
@@ -45,13 +43,13 @@ impl Sessions {
                     return Outcome::error(exec_failed(session_id, "session is not live"));
                 }
             }
-            let (app_container, working_dir) = entry.exec_target();
-            (app_container.to_owned(), working_dir.to_owned())
+            entry.exec_target().clone()
         };
+        let app_container = exec_target.container.as_str();
         let working_dir = params
             .working_dir
             .as_deref()
-            .unwrap_or(default_working_dir.as_str());
+            .unwrap_or(exec_target.working_dir.as_str());
 
         let runtime = match self.inner.runtime.get().await {
             Ok(runtime) => runtime,
@@ -62,7 +60,7 @@ impl Sessions {
 
         // Inspect before executing so a removed or stopped app container is an
         // `exec_failed`, not a command exit code reported by the runtime.
-        match runtime.inspect_container(&app_container).await {
+        match runtime.inspect_container(app_container).await {
             Ok(state) if state.status == ContainerStatus::Running => {}
             Ok(state) => {
                 return Outcome::error(exec_failed(
@@ -80,7 +78,7 @@ impl Sessions {
 
         match runtime
             .exec(
-                &app_container,
+                app_container,
                 &params.argv(),
                 Some(working_dir),
                 &BTreeMap::new(),
@@ -99,15 +97,6 @@ impl Sessions {
             )),
         }
     }
-}
-
-/// Builds the `unknown_session` Tool error.
-fn unknown_session(session_id: SessionId) -> ToolError {
-    ToolError::with_data(
-        UNKNOWN_SESSION,
-        format!("unknown session: {session_id}"),
-        json!({ "session_id": session_id.to_string() }),
-    )
 }
 
 /// Builds the `exec_failed` Tool error for one Session.

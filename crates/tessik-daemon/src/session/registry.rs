@@ -60,6 +60,15 @@ pub(crate) struct EntryState {
     pub(crate) session_state: SessionState,
 }
 
+/// Where `exec` runs inside one Session.
+#[derive(Debug, Clone)]
+pub(crate) struct ExecTarget {
+    /// Container name of the app Service.
+    pub(crate) container: String,
+    /// Working directory `exec` uses when the call does not name one.
+    pub(crate) working_dir: String,
+}
+
 /// One registered Session.
 #[derive(Debug)]
 pub(crate) struct Entry {
@@ -67,10 +76,8 @@ pub(crate) struct Entry {
     pub(crate) workspace: String,
     /// Optional Session label reported on every result.
     pub(crate) name: Option<String>,
-    /// Container name of the app Service, the target of `exec`.
-    pub(crate) app_container: String,
-    /// Working directory `exec` uses when the call does not name one.
-    pub(crate) working_dir: String,
+    /// Target of `exec` for this Session.
+    exec_target: ExecTarget,
     state: Arc<AsyncMutex<EntryState>>,
     ended: AtomicBool,
     /// Background health supervision tasks, one per Service.
@@ -79,17 +86,11 @@ pub(crate) struct Entry {
 
 impl Entry {
     /// Registers a new Session in the provisioning phase.
-    pub(crate) fn new(
-        workspace: String,
-        name: Option<String>,
-        app_container: String,
-        working_dir: String,
-    ) -> Self {
+    pub(crate) fn new(workspace: String, name: Option<String>, exec_target: ExecTarget) -> Self {
         Self {
             workspace,
             name,
-            app_container,
-            working_dir,
+            exec_target,
             state: Arc::new(AsyncMutex::new(EntryState {
                 phase: Phase::Provisioning,
                 resources: Resources::default(),
@@ -103,9 +104,9 @@ impl Entry {
         }
     }
 
-    /// Returns the app container and default working directory for `exec`.
-    pub(crate) fn exec_target(&self) -> (&str, &str) {
-        (&self.app_container, &self.working_dir)
+    /// Returns the container and default working directory for `exec`.
+    pub(crate) fn exec_target(&self) -> &ExecTarget {
+        &self.exec_target
     }
 
     /// Locks this Session's lifecycle state.

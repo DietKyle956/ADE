@@ -32,14 +32,14 @@ use std::time::Duration;
 use serde_json::json;
 use tessik_protocol::{
     INVALID_CONFIG, Outcome, RUNTIME_UNAVAILABLE, ServiceState, ServiceStatus, SessionCreateParams,
-    SessionData, SessionEndParams, SessionId, SessionState, ToolError,
+    SessionData, SessionEndParams, SessionId, SessionState, ToolError, UNKNOWN_SESSION,
 };
 
 use crate::config::{ServiceRole, load_workspace_config};
 use crate::runtime::{RuntimeError, RuntimeHandle};
 
 use provision::Plan;
-use registry::{Entry, Phase, Registry};
+use registry::{Entry, ExecTarget, Phase, Registry};
 use supervision::SupervisionSettings;
 
 /// Environment variable overriding the readiness deadline, in milliseconds.
@@ -191,8 +191,10 @@ impl Sessions {
         let entry = Arc::new(Entry::new(
             params.workspace.clone(),
             params.name.clone(),
-            plan.container(&app.name),
-            config.setup.working_dir.clone(),
+            ExecTarget {
+                container: plan.container(&app.name),
+                working_dir: config.setup.working_dir.clone(),
+            },
         ));
         // Take the lifecycle lock before publishing the entry, so a concurrent
         // `end` cannot tear down a half-built Environment.
@@ -331,6 +333,16 @@ impl Sessions {
     pub fn exists(&self, id: &SessionId) -> bool {
         self.inner.registry.exists(id)
     }
+}
+
+/// Builds the `unknown_session` Tool error for an id the daemon has not
+/// registered or has already torn down.
+pub(crate) fn unknown_session(session_id: SessionId) -> ToolError {
+    ToolError::with_data(
+        UNKNOWN_SESSION,
+        format!("unknown session: {session_id}"),
+        json!({ "session_id": session_id.to_string() }),
+    )
 }
 
 /// Maps a runtime detection failure onto the `runtime_unavailable` Tool error.

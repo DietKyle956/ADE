@@ -20,10 +20,15 @@ use tessik_testkit::{
 
 /// Fixture Workspace: one app Service with a TCP readiness probe and a Setup
 /// command that succeeds without touching the declared lockfile.
+///
+/// The Setup section declares a non-default `working_dir`, so `exec` without
+/// an explicit directory proves the configured value is the default rather
+/// than the built-in `/workspace` mount.
 const FIXTURE: &str = r#"app_url = "http://127.0.0.1:3000"
 
 [setup]
 command = ["sh", "-c", "true"]
+working_dir = "/workspace/app"
 lockfiles = ["package-lock.json"]
 
 [[services]]
@@ -278,7 +283,7 @@ async fn exec_captures_output_in_the_default_working_dir() {
         [
             "exec",
             "-w",
-            "/workspace",
+            "/workspace/app",
             container.as_str(),
             "printf",
             "hello stdout\n"
@@ -300,7 +305,7 @@ async fn exec_honours_an_explicit_working_dir() {
     let outcome = contract
         .exec(
             session.session_id,
-            json!({"command": "true", "working_dir": "/workspace/app"}),
+            json!({"command": "true", "working_dir": "/workspace/src"}),
         )
         .await;
     let data = exec_data(&outcome);
@@ -313,7 +318,7 @@ async fn exec_honours_an_explicit_working_dir() {
     let container = format!("tessik-{}-web", session.session_id);
     assert_eq!(
         argv,
-        ["exec", "-w", "/workspace/app", container.as_str(), "true"],
+        ["exec", "-w", "/workspace/src", container.as_str(), "true"],
         "the explicit working dir should follow -w in the traced argv"
     );
 

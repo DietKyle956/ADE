@@ -35,8 +35,8 @@ use tessik_protocol::tools::SESSION_CREATE_TOOL;
 use tessik_protocol::{
     ContractVersion, ContractVersionParams, ErrorCode, ExecParams, FrameError, INVALID_ARGUMENTS,
     Method, NOT_IMPLEMENTED, Outcome, PathInputs, Request, Response, SessionCreateParams,
-    SessionEndParams, ToolCallParams, ToolError, UNKNOWN_SESSION, UNKNOWN_TOOL, find_tool,
-    init_logging, read_frame, resolve, tools, write_frame,
+    SessionEndParams, ToolCallParams, ToolError, UNKNOWN_TOOL, find_tool, init_logging, read_frame,
+    resolve, tools, write_frame,
 };
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedWriteHalf;
@@ -940,11 +940,7 @@ async fn tools_call(request: &Request, state: &DaemonState) -> Response {
             return domain_error(
                 request.id,
                 Method::ToolsCall,
-                ToolError::with_data(
-                    UNKNOWN_SESSION,
-                    format!("unknown session: {session_id}"),
-                    json!({ "session_id": session_id.to_string() }),
-                ),
+                session::unknown_session(session_id),
             );
         }
         if tool.name == "exec" {
@@ -954,11 +950,7 @@ async fn tools_call(request: &Request, state: &DaemonState) -> Response {
                     return domain_error(
                         request.id,
                         Method::ToolsCall,
-                        ToolError::with_data(
-                            INVALID_ARGUMENTS,
-                            error.to_string(),
-                            json!({ "argument": error.argument, "detail": error.detail }),
-                        ),
+                        ToolError::with_data(INVALID_ARGUMENTS, error.to_string(), error.data()),
                     );
                 }
             };
