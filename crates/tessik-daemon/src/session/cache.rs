@@ -461,8 +461,7 @@ mod tests {
         let missing_path = path_str(&root.path().join("absent"));
 
         let error = SetupCache::new(&missing_path, &config(), data.path())
-            .err()
-            .expect("missing workspace fails");
+            .expect_err("missing workspace fails");
 
         assert_eq!(error.field(), "workspace");
     }
@@ -474,8 +473,7 @@ mod tests {
         fs::create_dir(workspace.path().join("package-lock.json")).expect("directory");
 
         let error = SetupCache::new(&path_str(workspace.path()), &config(), data.path())
-            .err()
-            .expect("unreadable lockfile fails");
+            .expect_err("unreadable lockfile fails");
 
         assert_eq!(error.field(), "setup.lockfiles[0]");
     }
