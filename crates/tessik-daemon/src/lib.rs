@@ -11,6 +11,9 @@
 /// Workspace configuration model, loading, and validation.
 pub mod config;
 
+/// Container runtime detection, invocation, and lifecycle driver.
+pub mod runtime;
+
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write as _};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};

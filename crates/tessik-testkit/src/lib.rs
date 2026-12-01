@@ -11,11 +11,13 @@
 
 pub mod clock;
 pub mod detached;
+pub mod fake_runtime;
 pub mod layout;
 pub mod workspace;
 
 pub use clock::FixedClock;
 pub use detached::AutoDaemon;
+pub use fake_runtime::{FAKE_RUNTIME_BINARY, FakeRuntime, Invocation};
 pub use layout::DaemonLayout;
 pub use workspace::Workspace;
 
@@ -76,6 +78,12 @@ pub enum TestkitError {
     /// Local filesystem work failed.
     #[error("testkit I/O failed: {0}")]
     Io(#[from] io::Error),
+    /// The fake runtime wrote JSON the helper could not decode.
+    #[error("fake runtime JSON failed: {0}")]
+    Json(#[from] serde_json::Error),
+    /// The fake runtime wrote state the helper could not interpret.
+    #[error("fake runtime state error: {0}")]
+    State(String),
     /// A child process outlived its output budget.
     #[error("`{program}` did not exit within {timeout:?}")]
     CommandTimeout { program: String, timeout: Duration },
