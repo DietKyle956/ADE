@@ -129,8 +129,34 @@ pub(crate) struct ServiceRun {
 }
 
 impl ServiceRun {
-    /// Renders the Service status carried by a Session result.
+    /// Renders the Service status carried by a create or end result.
     pub(crate) fn status(&self) -> ServiceStatus {
+        let state = if self.ready {
+            ServiceState::Ready
+        } else if self.failed {
+            ServiceState::Failed
+        } else {
+            ServiceState::Starting
+        };
+        let last_error = if self.ready {
+            None
+        } else {
+            self.last_error.clone()
+        };
+        self.status_with(state, 0, last_error)
+    }
+
+    /// Renders a status for a live supervision transition.
+    ///
+    /// Supervision owns the observed state, restart count, and last error, so
+    /// it passes them in; the Service identity, endpoint, and log tail stay
+    /// derived from this run.
+    pub(crate) fn status_with(
+        &self,
+        state: ServiceState,
+        restart_count: u32,
+        last_error: Option<String>,
+    ) -> ServiceStatus {
         let endpoint = self
             .readiness_port
             .and_then(|port| self.host_ports.get(&port).copied())
@@ -138,20 +164,10 @@ impl ServiceRun {
         ServiceStatus {
             name: self.service.name.clone(),
             role: self.role,
-            state: if self.ready {
-                ServiceState::Ready
-            } else if self.failed {
-                ServiceState::Failed
-            } else {
-                ServiceState::Starting
-            },
+            state,
             endpoint,
-            restart_count: 0,
-            last_error: if self.ready {
-                None
-            } else {
-                self.last_error.clone()
-            },
+            restart_count,
+            last_error,
             log_tail: self.log_tail.clone(),
         }
     }

@@ -80,8 +80,8 @@ impl Default for SupervisionSettings {
 impl SupervisionSettings {
     /// Parses the supervision settings from the daemon environment.
     ///
-    /// A blank or unparsable value falls back to the documented default; an
-    /// interval or window of zero is ignored so a watcher always waits.
+    /// A blank, unparsable, or zero value falls back to the documented default:
+    /// a watcher always waits, and a Service is always restarted at least once.
     pub(crate) fn from_env() -> Self {
         let health_interval = std::env::var(HEALTH_INTERVAL_ENV)
             .ok()
@@ -91,6 +91,7 @@ impl SupervisionSettings {
         let restart_threshold = std::env::var(RESTART_THRESHOLD_ENV)
             .ok()
             .and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|threshold| *threshold > 0)
             .unwrap_or(DEFAULT_RESTART_THRESHOLD);
         let restart_window = std::env::var(RESTART_WINDOW_ENV)
             .ok()
@@ -357,6 +358,11 @@ async fn supervise(
                 .await;
             }
             Readiness::Timeout | Readiness::Exited => {
+                // `wait_ready` records the failed probe on the run so the
+                // status names why the restarted Service is not ready yet.
+                if let Some(detail) = run.last_error.clone() {
+                    last_error = Some(detail);
+                }
                 publish(
                     &entry,
                     &run,
@@ -501,15 +507,7 @@ async fn publish(
     restart_count: u32,
     last_error: &Option<String>,
 ) {
-    let status = ServiceStatus {
-        name: run.service.name.clone(),
-        role: run.role,
-        state,
-        endpoint: endpoint(run),
-        restart_count,
-        last_error: last_error.clone(),
-        log_tail: run.log_tail.clone(),
-    };
+    let status = run.status_with(state, restart_count, last_error.clone());
     let mut guard = entry.lock().await;
     match guard
         .services
@@ -541,11 +539,4 @@ fn session_state_of(services: &[ServiceStatus]) -> SessionState {
     } else {
         SessionState::Degraded
     }
-}
-
-/// Returns the loopback endpoint a Service published, when it published one.
-fn endpoint(run: &ServiceRun) -> Option<String> {
-    run.readiness_port
-        .and_then(|port| run.host_ports.get(&port).copied())
-        .map(|host| format!("http://127.0.0.1:{host}"))
 }

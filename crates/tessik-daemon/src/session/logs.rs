@@ -49,8 +49,15 @@ pub(crate) async fn capture(
     while offset > 0 && !runtime_log.is_char_boundary(offset) {
         offset -= 1;
     }
-    *seen = runtime_log.len();
-    store(dir, service, &runtime_log[offset..]).unwrap_or(runtime_log)
+    match store(dir, service, &runtime_log[offset..]) {
+        Ok(stored) => {
+            // Advance only after the new suffix is durable, so a failed write
+            // is retried by the next capture instead of being dropped.
+            *seen = runtime_log.len();
+            stored
+        }
+        Err(_) => runtime_log,
+    }
 }
 
 /// Returns the final [`LOG_TAIL_LIMIT`] bytes of `text`, marked when clipped.

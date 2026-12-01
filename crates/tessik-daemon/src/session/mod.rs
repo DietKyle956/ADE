@@ -290,10 +290,15 @@ impl Sessions {
                 state.services.clone(),
             )),
             Phase::Provisioning | Phase::Live => {
+                // Mark ended and abort again under the lifecycle lock: `create`
+                // publishes its statuses, drops the guard, and only then
+                // installs supervisors, so an `end` that raced the first abort
+                // must not let newly installed tasks observe a teardown.
+                entry.mark_ended();
+                entry.abort_supervisors();
                 if let Ok(runtime) = self.inner.runtime.get().await {
                     teardown::teardown(&runtime, &mut state.resources).await;
                 }
-                entry.mark_ended();
                 state.phase = Phase::Ended;
                 let services = exited(&state.services);
                 state.services = services.clone();
