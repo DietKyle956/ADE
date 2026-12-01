@@ -47,7 +47,9 @@ const MAX_IN_FLIGHT: usize = 128;
 
 /// Process exit status used when another daemon already owns the runtime
 /// directory's instance lock.
-pub const EXIT_ALREADY_RUNNING: i32 = 75;
+///
+/// Mirrors the protocol constant so clients and daemons agree on one value.
+pub const EXIT_ALREADY_RUNNING: i32 = tessik_protocol::EXIT_ALREADY_RUNNING;
 
 /// Command-line arguments for the `tessikd` daemon.
 #[derive(Debug, Parser)]

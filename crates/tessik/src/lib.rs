@@ -12,11 +12,8 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use tessik_protocol::paths::{PathError, PathInputs, resolve, resolve_data_dir, resolve_socket};
-use tessik_protocol::{
-    Client, DataPath, ErrorCode, ProtocolError, ResolvedPaths, SocketPath, SpawnOptions,
-    connect_or_spawn,
-};
+use tessik_protocol::paths::{PathError, PathInputs, resolve, resolve_socket};
+use tessik_protocol::{Client, ErrorCode, ProtocolError, SpawnOptions, connect_or_spawn};
 
 /// Parsed command line for the `tessik` binary.
 #[derive(Debug, Parser)]
@@ -59,23 +56,11 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
                 Err(error) if error.code == ErrorCode::DaemonUnavailable => {
                     // No daemon is listening; resolving the data directory is
                     // only needed to spawn one.
-                    let data = resolve_data_dir(cli.data_dir.as_deref(), &PathInputs::from_env())?;
-                    let SocketPath {
-                        socket,
-                        runtime_dir,
-                        owns_runtime_dir,
-                    } = socket;
-                    let DataPath {
-                        data_dir,
-                        owns_data_dir,
-                    } = data;
-                    let paths = ResolvedPaths {
-                        socket,
-                        runtime_dir,
-                        data_dir,
-                        owns_runtime_dir,
-                        owns_data_dir,
-                    };
+                    let paths = resolve(
+                        cli.socket.as_deref(),
+                        cli.data_dir.as_deref(),
+                        &PathInputs::from_env(),
+                    )?;
                     let options = SpawnOptions {
                         daemon_bin: cli.daemon_bin.clone(),
                         ..Default::default()

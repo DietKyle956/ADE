@@ -61,6 +61,32 @@ fn pid_alive(pid: u32) -> bool {
     (unsafe { libc::kill(pid as libc::pid_t, 0) }) == 0
 }
 
+/// Reads the process group of `pid` from `/proc/<pid>/stat`.
+///
+/// The comm field is parenthesised and may itself contain spaces or `)`, so
+/// the parse starts after the last `)`: the remaining fields begin with
+/// state, then ppid, then pgrp. Field indices after that split are 0-based.
+fn process_group(pid: u32) -> u32 {
+    let path = format!("/proc/{pid}/stat");
+    let stat =
+        fs::read_to_string(&path).unwrap_or_else(|error| panic!("cannot read `{path}`: {error}"));
+    let (_, fields) = stat
+        .rsplit_once(')')
+        .unwrap_or_else(|| panic!("`{path}` has no comm field: {stat}"));
+    let mut fields = fields.split_whitespace();
+    let _state = fields
+        .next()
+        .unwrap_or_else(|| panic!("`{path}` has no state field: {stat}"));
+    let _ppid = fields
+        .next()
+        .unwrap_or_else(|| panic!("`{path}` has no ppid field: {stat}"));
+    fields
+        .next()
+        .unwrap_or_else(|| panic!("`{path}` has no pgrp field: {stat}"))
+        .parse::<u32>()
+        .unwrap_or_else(|error| panic!("`{path}` has an unparsable pgrp: {error}"))
+}
+
 /// Collects the pids whose command line contains `fragment` as one argument.
 ///
 /// Arguments are read from `/proc/<pid>/cmdline`, which separates them with
@@ -304,6 +330,12 @@ async fn spawned_daemon_survives_the_client() {
         .pid()
         .expect("the detached daemon should publish its pid");
     assert!(pid_alive(pid), "daemon pid {pid} should outlive the client");
+    assert_eq!(
+        process_group(pid),
+        pid,
+        "daemon pid {pid} should lead its own process group, proving the spawner \
+         detached it with process_group(0)"
+    );
 
     let client = Client::connect(layout.socket_path())
         .await

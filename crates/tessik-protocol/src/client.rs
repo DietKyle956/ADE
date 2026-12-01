@@ -259,15 +259,28 @@ impl Client {
         path: impl AsRef<Path>,
         handshake_timeout: Duration,
     ) -> Result<Self, ProtocolError> {
-        let stream = UnixStream::connect(path.as_ref()).await.map_err(|error| {
-            ProtocolError::new(
-                ErrorCode::DaemonUnavailable,
-                format!(
-                    "failed to connect to daemon at {}: {error}",
-                    path.as_ref().display()
-                ),
-            )
-        })?;
+        let connect = UnixStream::connect(path.as_ref());
+        let stream = match tokio::time::timeout(handshake_timeout, connect).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => {
+                return Err(ProtocolError::new(
+                    ErrorCode::DaemonUnavailable,
+                    format!(
+                        "failed to connect to daemon at {}: {error}",
+                        path.as_ref().display()
+                    ),
+                ));
+            }
+            Err(_) => {
+                return Err(ProtocolError::new(
+                    ErrorCode::Timeout,
+                    format!(
+                        "connecting to daemon at {} timed out after {handshake_timeout:?}",
+                        path.as_ref().display()
+                    ),
+                ));
+            }
+        };
 
         let (read_half, write_half) = stream.into_split();
         let (writer, frames) = mpsc::channel(WRITER_QUEUE_CAP);

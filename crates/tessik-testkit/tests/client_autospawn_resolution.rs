@@ -450,6 +450,65 @@ async fn sibling_binary_is_used_without_an_override() {
 }
 
 #[tokio::test]
+async fn no_daemon_binary_anywhere_reports_the_remedy() {
+    let root = tempfile::tempdir().expect("temporary root should be created");
+    let layout = DaemonLayout::from_root(root.path());
+    let cli_binary = binary("tessik").expect("tessik CLI should be built");
+    let bin_dir = root.path().join("bin");
+    let path_dir = root.path().join("pathdir");
+    std::fs::create_dir_all(&bin_dir).expect("bin directory should be created");
+    std::fs::create_dir_all(&path_dir).expect("PATH directory should be created");
+
+    let cli = bin_dir.join("tessik");
+    copy_executable(&cli_binary, &cli);
+    assert!(
+        !bin_dir.join("tessikd").exists(),
+        "the copied CLI must have no sibling daemon, or the PATH fallback is not exhausted"
+    );
+    assert!(
+        std::fs::read_dir(&path_dir)
+            .expect("PATH directory should be readable")
+            .next()
+            .is_none(),
+        "the PATH directory must be empty so no candidate is found"
+    );
+
+    let output = version_command(&cli, root.path(), None)
+        .env("PATH", &path_dir)
+        .output()
+        .expect("tessik CLI should run");
+
+    assert!(
+        !output.status.success(),
+        "a client with no daemon binary anywhere must fail, not spawn; status: {}",
+        output.status
+    );
+    let stderr = text(&output.stderr);
+    for fragment in [
+        "daemon_unavailable",
+        "tessikd binary not found",
+        "TESSIKD_BIN",
+        "--daemon-bin",
+        "PATH",
+    ] {
+        assert!(
+            stderr.contains(fragment),
+            "stderr should mention {fragment:?}; got: {stderr}"
+        );
+    }
+    assert!(
+        !layout.socket_path().exists(),
+        "no daemon should have been spawned at {}",
+        layout.socket_path().display()
+    );
+    assert!(
+        !layout.pid_file_path().exists(),
+        "no daemon should have published a pid at {}",
+        layout.pid_file_path().display()
+    );
+}
+
+#[tokio::test]
 async fn path_is_used_when_no_sibling_exists() {
     let dir = tempfile::tempdir().expect("temporary root should be created");
     let root = SpawnedRoot::new(dir);

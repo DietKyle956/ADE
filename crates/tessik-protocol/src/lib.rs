@@ -38,3 +38,5 @@ pub const CONTRACT_SEMVER: &str = env!("CARGO_PKG_VERSION");
 pub const PROTOCOL_MAJOR: u32 = 1;
 /// Oldest client major version the daemon accepts.
 pub const MIN_CLIENT_MAJOR: u32 = 1;
+/// Process exit status a daemon uses when another daemon owns the instance lock.
+pub const EXIT_ALREADY_RUNNING: i32 = 75;

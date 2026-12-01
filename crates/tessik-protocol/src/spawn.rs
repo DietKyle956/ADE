@@ -18,9 +18,12 @@
 //! A spawned daemon must outlive this process: it gets a null stdin, its own
 //! process group, stdout and stderr redirected to an owner-only log in the
 //! data directory, and is never killed here, on success or on deadline. The
-//! child is reaped by a detached thread so a finished daemon leaves no zombie.
+//! child is owned by a guard for the whole wait; dropping it hands a
+//! still-running daemon to a reaping thread and forgets one already reaped, so
+//! no early return leaves a zombie or reaps the same child twice.
 
 use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -52,10 +55,6 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 /// Delay between readiness probes while waiting for a daemon.
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
-/// Exit status `tessikd` uses when another daemon already holds the instance
-/// lock. Such an exit is benign: the other daemon is the one to wait for.
-const ALREADY_RUNNING_EXIT: i32 = 75;
-
 /// How to find and start a daemon when none is running.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpawnOptions {
@@ -70,6 +69,45 @@ impl Default for SpawnOptions {
         Self {
             daemon_bin: None,
             deadline: DEFAULT_SPAWN_DEADLINE,
+        }
+    }
+}
+
+/// Owns the daemon this client spawned.
+///
+/// The child must outlive the client, so dropping the guard never kills it: a
+/// still-running child is handed to a reaping thread, while one already reaped
+/// by [`SpawnedChild::try_wait`] is simply forgotten. That makes every early
+/// return leave exactly one owner of the child and never reaps it twice.
+struct SpawnedChild {
+    child: Option<Child>,
+}
+
+impl SpawnedChild {
+    fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    /// Returns the exit status once; a reaped child is forgotten.
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        let Some(child) = self.child.as_mut() else {
+            return Ok(None);
+        };
+        let status = child.try_wait()?;
+        if status.is_some() {
+            self.child = None;
+        }
+        Ok(status)
+    }
+}
+
+impl Drop for SpawnedChild {
+    /// Detaches a still-running child to a reaping thread.
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = std::thread::spawn(move || {
+                let _ = child.wait();
+            });
         }
     }
 }
@@ -125,14 +163,12 @@ pub async fn connect_or_spawn(
 
     let bin = resolve_daemon_bin(options)?;
     let log_path = paths.data_dir.join(DAEMON_LOG_FILE);
-    let mut child = spawn_daemon(&bin, paths, &log_path)?;
-    let mut reaped = false;
+    let mut child = SpawnedChild::new(spawn_daemon(&bin, paths, &log_path)?);
 
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                reaped = true;
-                if status.code() != Some(ALREADY_RUNNING_EXIT) {
+                if status.code() != Some(crate::EXIT_ALREADY_RUNNING) {
                     return Err(exited_error(&status, &log_path));
                 }
                 // Another daemon won the instance lock; it is the one to wait
@@ -140,9 +176,6 @@ pub async fn connect_or_spawn(
             }
             Ok(None) => {}
             Err(source) => {
-                if !reaped {
-                    detach(child);
-                }
                 return Err(ProtocolError::new(
                     ErrorCode::DaemonUnavailable,
                     format!(
@@ -155,26 +188,11 @@ pub async fn connect_or_spawn(
 
         match remaining_budget(deadline) {
             Some(budget) => match probe_socket(&paths.socket, budget).await {
-                Ok(Some(client)) => {
-                    if !reaped {
-                        detach(child);
-                    }
-                    return Ok(client);
-                }
+                Ok(Some(client)) => return Ok(client),
                 Ok(None) => {}
-                Err(error) => {
-                    if !reaped {
-                        detach(child);
-                    }
-                    return Err(error);
-                }
+                Err(error) => return Err(error),
             },
-            None => {
-                if !reaped {
-                    detach(child);
-                }
-                return Err(deadline_error(&lock_path, options.deadline));
-            }
+            None => return Err(deadline_error(&lock_path, options.deadline)),
         }
 
         tokio::time::sleep(POLL_INTERVAL).await;
@@ -243,15 +261,6 @@ async fn probe_socket(socket: &Path, budget: Duration) -> Result<Option<Client>,
         }
         Err(error) => Err(error),
     }
-}
-
-/// Reaps the daemon on a detached thread so this process leaves no zombie.
-///
-/// The child keeps running; nothing here waits for it in the caller.
-fn detach(mut child: Child) {
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
 }
 
 /// Creates `path` recursively and restricts it to mode 0700 when appropriate.
