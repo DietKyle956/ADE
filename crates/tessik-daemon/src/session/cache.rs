@@ -101,9 +101,7 @@ impl SetupCache {
                 target: cache_dir.clone(),
             })
             .collect();
-        let marker = data_dir
-            .join("setup-cache")
-            .join(format!("{key}.complete"));
+        let marker = data_dir.join("setup-cache").join(format!("{key}.complete"));
 
         Ok(Self {
             key,
@@ -344,8 +342,7 @@ mod tests {
 
         let mut command = config();
         command.setup.command.push("--no-audit".to_owned());
-        let command_key =
-            SetupCache::new(&workspace_path, &command, data.path()).expect("command");
+        let command_key = SetupCache::new(&workspace_path, &command, data.path()).expect("command");
 
         let mut working_dir = config();
         working_dir.setup.working_dir = "/workspace/app".to_owned();
@@ -445,11 +442,12 @@ mod tests {
         let changed = SetupCache::new(&workspace_path, &config, data.path()).expect("changed");
         assert_ne!(changed.key(), cache.key());
         assert!(!changed.has_marker());
-        assert!(data
-            .path()
-            .join("setup-cache")
-            .join(format!("{}.complete", cache.key()))
-            .is_file());
+        assert!(
+            data.path()
+                .join("setup-cache")
+                .join(format!("{}.complete", cache.key()))
+                .is_file()
+        );
 
         cache.invalidate().expect("invalidate");
         assert!(!cache.has_marker());

@@ -357,7 +357,8 @@ fn setup_executions(invocations: &[Invocation]) -> Vec<&[String]> {
         .iter()
         .map(|invocation| invocation.argv.as_slice())
         .filter(|argv| {
-            argv.first().is_some_and(|argument| argument.as_str() == "exec")
+            argv.first()
+                .is_some_and(|argument| argument.as_str() == "exec")
                 && argv.iter().any(|argument| argument.as_str() == "npm")
                 && argv.iter().any(|argument| argument.as_str() == "ci")
         })
@@ -463,8 +464,8 @@ async fn ready_session_reports_a_reachable_endpoint_and_end_removes_resources() 
         None,
         "cache volumes outlive the Session and must not carry its label"
     );
-    let cache_key = label(volume_create, CACHE_KEY_LABEL)
-        .expect("a cache volume should carry its cache key");
+    let cache_key =
+        label(volume_create, CACHE_KEY_LABEL).expect("a cache volume should carry its cache key");
     assert_eq!(cache_key.len(), 64, "the cache key should be a hex digest");
     assert!(
         cache_key.bytes().all(|byte| byte.is_ascii_hexdigit()),

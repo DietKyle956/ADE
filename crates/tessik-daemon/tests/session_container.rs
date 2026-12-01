@@ -227,8 +227,8 @@ async fn create_ready_session(client: &Client, workspace: &str) -> SessionData {
 
 /// Ends one Session and requires the daemon to report it ended.
 async fn end_session(client: &Client, session_id: SessionId) {
-    let params =
-        serde_json::to_value(SessionEndParams { session_id }).expect("serialize session.end params");
+    let params = serde_json::to_value(SessionEndParams { session_id })
+        .expect("serialize session.end params");
     let ended: Outcome<SessionData> = client
         .request(Method::SessionEnd, params)
         .await

@@ -470,10 +470,9 @@ fn volume_inspect_prints_stored_labels_and_reports_missing_volumes() {
         "ade-vol",
     ]));
 
-    let inspected: Value = serde_json::from_str(&success(&harness.run(&[
-        "volume", "inspect", "ade-vol",
-    ])))
-    .expect("volume inspect should be JSON");
+    let inspected: Value =
+        serde_json::from_str(&success(&harness.run(&["volume", "inspect", "ade-vol"])))
+            .expect("volume inspect should be JSON");
     assert_eq!(
         inspected,
         json!([{
