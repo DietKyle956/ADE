@@ -1,10 +1,12 @@
-//! Real-container test for session provisioning, teardown, and setup caching.
+//! Real-container test for session provisioning, teardown, setup caching, and
+//! crash supervision.
 //!
 //! Three Sessions run against one daemon and one Workspace: the first runs the
 //! setup command, the second (same lockfile) skips it, and the third (changed
-//! lockfile) runs it again. Marked `#[ignore]` because it needs a live Podman
-//! or Docker: the ordinary workspace test run skips it, and CI's Docker job
-//! runs it with `cargo test --workspace --all-targets -- --ignored container_`.
+//! lockfile) runs it again. A fourth test kills the app container and requires
+//! the supervisor to restart it. Marked `#[ignore]` because it needs a live
+//! Podman or Docker: the ordinary workspace test run skips it, and CI's Docker
+//! job runs it with `cargo test --workspace --all-targets -- --ignored container_`.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -51,6 +53,27 @@ const LOCKFILE: &str = "package-lock.json";
 const LOCKFILE_CONTENTS: &str = "{\"lockfileVersion\":3}\n";
 /// Lockfile contents that must invalidate the cached setup result.
 const LOCKFILE_CONTENTS_CHANGED: &str = "{\"lockfileVersion\":3,\"packages\":{}}\n";
+
+/// Fixture Workspace whose app Service declares an HTTP health probe.
+///
+/// The probe hits `/`, which the node app answers with `ok`, so the daemon
+/// treats a killed app as unhealthy and restarts it. Setup runs once to mirror
+/// the provisioning fixture; supervision is what this test exercises.
+const SUPERVISED_WORKSPACE_CONFIG: &str = r#"app_url = "http://127.0.0.1:3000"
+
+[setup]
+command = ["sh", "-c", "echo tessik-setup-ran; echo ran >> /workspace/setup-runs.txt"]
+lockfiles = ["package-lock.json"]
+cache_dirs = ["/workspace/cache"]
+
+[[services]]
+name = "web"
+role = "app"
+command = ["node", "-e", "require('http').createServer((q,s)=>s.end('ok')).listen(3000,'0.0.0.0')"]
+ports = [3000]
+readiness = { tcp_port = 3000 }
+health = { interval_seconds = 1, http_path = "/" }
+"#;
 
 #[tokio::test]
 #[ignore = "requires container runtime"]
@@ -181,6 +204,100 @@ async fn container_setup_cache_skips_unchanged_lockfiles_and_reruns_after_change
     daemon.shutdown().await.expect("shut tessikd down");
 }
 
+#[tokio::test]
+#[ignore = "requires container runtime"]
+async fn container_supervisor_restarts_a_killed_app() {
+    let workspace = Workspace::new().expect("create fixture Workspace");
+    workspace
+        .write("tessik.toml", SUPERVISED_WORKSPACE_CONFIG)
+        .expect("write tessik.toml");
+    workspace
+        .write(LOCKFILE, LOCKFILE_CONTENTS)
+        .expect("write package-lock.json");
+    allow_container_writes(&workspace);
+    let workspace_path = workspace
+        .path()
+        .to_str()
+        .expect("Workspace path is UTF-8")
+        .to_owned();
+    // The daemon keys the cache by the canonical path, so cleanup must too.
+    let canonical_workspace = std::fs::canonicalize(workspace.path())
+        .expect("canonicalize the fixture Workspace")
+        .to_str()
+        .expect("canonical Workspace path is UTF-8")
+        .to_owned();
+
+    // The testkit clears the child environment; runtime detection needs PATH.
+    // A short health interval keeps the post-kill sample prompt.
+    let daemon = TestDaemon::spawn_with(TestDaemonConfig {
+        paths: DaemonPaths::Flags,
+        daemon_binary: None,
+        cli_binary: None,
+        env: vec![
+            (
+                OsString::from("PATH"),
+                std::env::var_os("PATH").unwrap_or_default(),
+            ),
+            (
+                OsString::from("TESSIK_HEALTH_INTERVAL_MS"),
+                OsString::from("200"),
+            ),
+        ],
+    })
+    .await
+    .expect("spawn tessikd");
+
+    // `session.create` may pull an image and wait out the readiness deadline
+    // (180 s by default), far beyond the client's 30 s request deadline.
+    let client = Client::connect(daemon.socket_path())
+        .await
+        .expect("connect typed client")
+        .with_timeout(Duration::from_secs(300));
+    let engine = resolve_engine();
+
+    let session = create_ready_session(&client, &workspace_path).await;
+    assert_ready_app(&session);
+
+    // Killing the app process forces the supervisor to restart it. Observe the
+    // stop first: the restart backoff starts at 1 s, so the container cannot
+    // come back up between the kill and the first stop sample.
+    let container = app_container_name(&engine, session.session_id);
+    kill_container(&engine, &container);
+    wait_for_container_state(
+        &engine,
+        &container,
+        false,
+        Duration::from_secs(10),
+        "the kill to stop the app",
+    )
+    .await;
+    wait_for_container_state(
+        &engine,
+        &container,
+        true,
+        Duration::from_secs(20),
+        "the supervisor restart",
+    )
+    .await;
+
+    let ended = end_session(&client, session.session_id).await;
+    let web = ended
+        .services
+        .iter()
+        .find(|service| service.name == APP_SERVICE)
+        .unwrap_or_else(|| panic!("session end result carries no `{APP_SERVICE}` Service"));
+    assert!(
+        web.restart_count >= 1,
+        "supervisor did not restart the killed `{APP_SERVICE}` Service: {web:?}"
+    );
+
+    // Cache volumes outlive Sessions by design, so the test owns their removal.
+    remove_workspace_cache_volumes(&engine, &canonical_workspace);
+
+    client.close().await;
+    daemon.shutdown().await.expect("shut tessikd down");
+}
+
 /// Lets the container's unprivileged user write inside the fixture Workspace.
 ///
 /// The app image runs as a non-root user while the temp directory is owned by
@@ -228,8 +345,11 @@ async fn create_ready_session(client: &Client, workspace: &str) -> SessionData {
     session
 }
 
-/// Ends one Session and requires the daemon to report it ended.
-async fn end_session(client: &Client, session_id: SessionId) {
+/// Ends one Session and returns the daemon's final Session data.
+///
+/// The daemon must report the Session ended; the returned data carries the
+/// per-Service supervision state the tests assert on.
+async fn end_session(client: &Client, session_id: SessionId) -> SessionData {
     let params = serde_json::to_value(SessionEndParams { session_id })
         .expect("serialize session.end params");
     let ended: Outcome<SessionData> = client
@@ -241,6 +361,7 @@ async fn end_session(client: &Client, session_id: SessionId) {
         .unwrap_or_else(|error| panic!("session.end failed: {}: {}", error.code, error.message));
     assert_eq!(ended.state, SessionState::Ended);
     assert_eq!(ended.session_id, session_id);
+    ended
 }
 
 /// Asserts the Session's app Service is ready and returns it.
@@ -261,6 +382,91 @@ fn assert_ready_app(session: &SessionData) -> &ServiceStatus {
         .expect("a ready published Service reports its endpoint");
     assert!(!endpoint.is_empty(), "Service endpoint is empty");
     web
+}
+
+/// Returns the engine name of the Session's app container.
+///
+/// Names are `tessik-<session id>-<service>`; the suffix filter also skips the
+/// exited setup container that carries the same Session label.
+fn app_container_name(engine: &str, session_id: SessionId) -> String {
+    let filter = format!("label={SESSION_LABEL}={session_id}");
+    let output = Command::new(engine)
+        .args(["ps", "-a", "--filter"])
+        .arg(&filter)
+        .args(["--format", "{{.Names}}"])
+        .output()
+        .unwrap_or_else(|error| panic!("failed to run `{engine} ps`: {error}"));
+    assert!(
+        output.status.success(),
+        "`{engine} ps -a {filter}` failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let listing = String::from_utf8_lossy(&output.stdout);
+    let suffix = format!("-{APP_SERVICE}");
+    listing
+        .lines()
+        .map(str::trim)
+        .find(|name| name.ends_with(&suffix))
+        .unwrap_or_else(|| {
+            panic!("engine lists no `{APP_SERVICE}` container for session {session_id}:\n{listing}")
+        })
+        .to_owned()
+}
+
+/// Kills one container through the engine so the supervisor sees an exit.
+fn kill_container(engine: &str, container: &str) {
+    let output = Command::new(engine)
+        .arg("kill")
+        .arg(container)
+        .output()
+        .unwrap_or_else(|error| panic!("failed to run `{engine} kill {container}`: {error}"));
+    assert!(
+        output.status.success(),
+        "`{engine} kill {container}` failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Reports whether the engine sees `container` running.
+fn container_is_running(engine: &str, container: &str) -> bool {
+    let output = Command::new(engine)
+        .args(["inspect", "-f", "{{.State.Running}}"])
+        .arg(container)
+        .output()
+        .unwrap_or_else(|error| panic!("failed to run `{engine} inspect {container}`: {error}"));
+    assert!(
+        output.status.success(),
+        "`{engine} inspect {container}` failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim() == "true"
+}
+
+/// Waits until the engine reports `container` in the requested state.
+///
+/// Polling `inspect` is the authority here: the daemon restarts the process,
+/// so a state flip proves supervision acted. Every wait is deadline-bounded and
+/// fails loudly with the phase that never arrived.
+async fn wait_for_container_state(
+    engine: &str,
+    container: &str,
+    running: bool,
+    timeout: Duration,
+    phase: &str,
+) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if container_is_running(engine, container) == running {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "`{container}` did not reach running={running} (waiting for {phase}) within {} s",
+                timeout.as_secs()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// Returns the captured log path of the app Service for `session_id`.

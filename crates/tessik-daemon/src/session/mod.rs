@@ -1,11 +1,14 @@
-//! Session lifecycle: provisioning, readiness, log capture, and teardown.
+//! Session lifecycle: provisioning, readiness, log capture, health
+//! supervision, and teardown.
 //!
 //! A [`Sessions`] value owns the in-memory registry of live Sessions and the
 //! [`RuntimeHandle`] every Session provisions through. `create` validates the
 //! Workspace configuration before touching a container runtime, registers the
 //! Session first so a concurrent `end` can always find it, builds the
-//! Environment, waits for readiness, and captures each Service's logs. `end`
-//! removes the Environment best-effort and leaves the recorded logs on disk.
+//! Environment, waits for readiness, captures each Service's logs, and starts
+//! one background supervisor per Service that is not already failed. `end`
+//! stops those supervisors, removes the Environment best-effort, and leaves
+//! the recorded logs on disk.
 //!
 //! The registry lock is a synchronous mutex and is never held across an
 //! `.await`; each Session carries its own asynchronous lifecycle lock, which
@@ -16,6 +19,7 @@ mod logs;
 mod provision;
 mod readiness;
 mod registry;
+mod supervision;
 mod teardown;
 
 use std::collections::HashMap;
@@ -34,6 +38,7 @@ use crate::runtime::{RuntimeError, RuntimeHandle};
 
 use provision::Plan;
 use registry::{Entry, Phase, Registry};
+use supervision::SupervisionSettings;
 
 /// Environment variable overriding the readiness deadline, in milliseconds.
 pub const READINESS_TIMEOUT_ENV: &str = "TESSIK_READINESS_TIMEOUT_MS";
@@ -55,6 +60,7 @@ struct Inner {
     runtime: RuntimeHandle,
     data_dir: PathBuf,
     readiness_timeout: Duration,
+    supervision: SupervisionSettings,
     registry: Registry,
     /// Per-setup-cache-key provisioning locks.
     ///
@@ -81,30 +87,49 @@ impl Inner {
 }
 
 impl Sessions {
-    /// Creates a Session manager, reading the readiness override once.
+    /// Creates a Session manager, reading the environment overrides once.
     ///
     /// An unset, blank, or unparsable [`READINESS_TIMEOUT_ENV`] falls back to
-    /// [`DEFAULT_READINESS_TIMEOUT`].
+    /// [`DEFAULT_READINESS_TIMEOUT`]; the supervision settings come from their
+    /// own environment variables, with their documented defaults.
     pub fn new(runtime: RuntimeHandle, data_dir: PathBuf) -> Self {
         let timeout = std::env::var(READINESS_TIMEOUT_ENV)
             .ok()
             .and_then(|value| value.trim().parse::<u64>().ok())
             .map(Duration::from_millis)
             .unwrap_or(DEFAULT_READINESS_TIMEOUT);
-        Self::with_readiness_timeout(runtime, data_dir, timeout)
+        Self::with_supervision_settings(runtime, data_dir, timeout, SupervisionSettings::from_env())
     }
 
     /// Creates a Session manager with an explicit readiness deadline.
+    ///
+    /// Supervision uses its default settings; tests rely on this constructor.
     pub fn with_readiness_timeout(
         runtime: RuntimeHandle,
         data_dir: PathBuf,
         readiness_timeout: Duration,
+    ) -> Self {
+        Self::with_supervision_settings(
+            runtime,
+            data_dir,
+            readiness_timeout,
+            SupervisionSettings::default(),
+        )
+    }
+
+    /// Creates a Session manager with explicit readiness and supervision settings.
+    pub(crate) fn with_supervision_settings(
+        runtime: RuntimeHandle,
+        data_dir: PathBuf,
+        readiness_timeout: Duration,
+        supervision: SupervisionSettings,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 runtime,
                 data_dir,
                 readiness_timeout,
+                supervision,
                 registry: Registry::new(),
                 cache_locks: Mutex::new(HashMap::new()),
             }),
@@ -185,20 +210,32 @@ impl Sessions {
 
                 let services: Vec<ServiceStatus> = runs.iter().map(|run| run.status()).collect();
                 let ready = runs.iter().all(|run| run.ready);
+                let session_state = if ready {
+                    SessionState::Ready
+                } else {
+                    SessionState::Degraded
+                };
                 let data = SessionData {
                     session_id,
                     workspace: Some(params.workspace.clone()),
                     name: params.name.clone(),
-                    state: if ready {
-                        SessionState::Ready
-                    } else {
-                        SessionState::Degraded
-                    },
+                    state: session_state,
                     services,
                 };
                 state.phase = Phase::Live;
                 state.services = data.services.clone();
+                state.session_state = data.state;
                 drop(state);
+
+                let supervisors = supervision::spawn(
+                    Arc::clone(&runtime),
+                    Arc::clone(&entry),
+                    runs,
+                    plan.log_dir.clone(),
+                    self.inner.supervision,
+                    self.inner.readiness_timeout,
+                );
+                entry.set_supervisors(supervisors);
 
                 if ready {
                     Outcome::ok(data)
@@ -225,7 +262,8 @@ impl Sessions {
     ///
     /// An unknown or already-failed Session id answers `ok` with an ended
     /// result carrying no Workspace. Repeated `end` calls answer the same
-    /// ended result, with every Service reported as `Exited`; failures while
+    /// ended result: a Service the supervisor already marked failed stays
+    /// failed, and every other Service is reported as `Exited`. Failures while
     /// removing resources never fail the call.
     pub async fn end(&self, params: &SessionEndParams) -> Outcome<SessionData> {
         let session_id = params.session_id;
@@ -233,6 +271,10 @@ impl Sessions {
             return Outcome::ok(unknown_ended(session_id));
         };
 
+        // Stop health supervision before touching any container, so no
+        // supervisor can observe or fight the teardown. A repeated `end`
+        // finds no tasks left.
+        entry.abort_supervisors();
         let mut state = entry.lock().await;
         match state.phase {
             Phase::Failed => Outcome::ok(unknown_ended(session_id)),
@@ -310,12 +352,17 @@ fn ended_data(
 }
 
 /// Returns copies of `services` with every Service reported as exited.
+///
+/// A Service the supervisor already marked failed stays failed: its exit was
+/// the reason it will never run again, and `end` reports the latest status.
 fn exited(services: &[ServiceStatus]) -> Vec<ServiceStatus> {
     services
         .iter()
         .cloned()
         .map(|mut service| {
-            service.state = ServiceState::Exited;
+            if service.state != ServiceState::Failed {
+                service.state = ServiceState::Exited;
+            }
             service
         })
         .collect()
