@@ -245,6 +245,20 @@ impl Client {
     /// [`ErrorCode::VersionMismatch`]; an unnegotiated connection is never
     /// returned.
     pub async fn connect(path: impl AsRef<Path>) -> Result<Self, ProtocolError> {
+        Self::connect_within(path, DEFAULT_TIMEOUT).await
+    }
+
+    /// Connects to `path` and completes the handshake within
+    /// `handshake_timeout`.
+    ///
+    /// This is the shared implementation behind [`Client::connect`] and the
+    /// auto-spawn readiness probe, which needs a deadline far shorter than a
+    /// request's. A failure after the socket is connected tears the connection
+    /// down before returning, so neither a task nor a socket is leaked.
+    pub(crate) async fn connect_within(
+        path: impl AsRef<Path>,
+        handshake_timeout: Duration,
+    ) -> Result<Self, ProtocolError> {
         let stream = UnixStream::connect(path.as_ref()).await.map_err(|error| {
             ProtocolError::new(
                 ErrorCode::DaemonUnavailable,
@@ -280,16 +294,34 @@ impl Client {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(writer);
 
-        let outcome: Outcome<ContractVersion> = shared
-            .send(
-                DEFAULT_TIMEOUT,
-                Method::ContractVersion,
-                handshake_params()?,
-            )
-            .await?;
-        let version = outcome.into_data().map_err(tool_error)?;
+        let params = match handshake_params() {
+            Ok(params) => params,
+            Err(error) => {
+                shared.shutdown().await;
+                return Err(error);
+            }
+        };
+        let outcome: Outcome<ContractVersion> = match shared
+            .send(handshake_timeout, Method::ContractVersion, params)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                shared.shutdown().await;
+                return Err(error);
+            }
+        };
+        let version = match outcome.into_data().map_err(tool_error) {
+            Ok(version) => version,
+            Err(error) => {
+                shared.shutdown().await;
+                return Err(error);
+            }
+        };
         if !version.accepts_client_major(PROTOCOL_MAJOR) {
-            return Err(version_mismatch(&version));
+            let error = version_mismatch(&version);
+            shared.shutdown().await;
+            return Err(error);
         }
 
         Ok(Self {

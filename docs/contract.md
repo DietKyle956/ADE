@@ -398,6 +398,8 @@ close(self)
 - `connect` opens the socket, sends the `contract.version` handshake with its
   compiled protocol major, awaits the response, and caches the negotiated
   version. It never returns a connection that has not been negotiated.
+  `connect_or_spawn` layers spawning over `connect`; `connect` stays the pure
+  operation (see [Client auto-spawn](#client-auto-spawn)).
 - `with_timeout` sets the default per-call deadline for the returned client.
   The initial default is 30 seconds, so a fresh client waits at most 30
   seconds per call. `request` uses that deadline; `request_within` overrides it
@@ -489,5 +491,52 @@ auto-spawn, and the testkit.
 The auto-spawn daemon log lives in the data directory as `daemon.log`, mode
 `0600`, so a spawned daemon never inherits the client's stdio.
 
-The spawn lock is reserved for client auto-spawn and is not used by this
-build.
+The spawn lock serialises client auto-spawn: it is created at mode `0600` and
+is held by the winning client for the spawn-and-ready window, so only one
+client spawns a daemon for a runtime directory.
+
+## Client auto-spawn
+
+`tessik_protocol::spawn::connect_or_spawn(paths: &ResolvedPaths, options:
+&SpawnOptions)` connects to a running daemon or starts one. `Client::connect`
+stays available as the pure, spawn-free operation.
+
+`SpawnOptions` has two fields:
+
+- `daemon_bin`: an explicit daemon path; the CLI flag is `--daemon-bin`.
+- `deadline`: the readiness budget, default 10 seconds.
+
+The daemon binary is resolved in this order: `options.daemon_bin`, then a
+non-empty `TESSIKD_BIN`, then a `tessikd` sibling of the current executable,
+then the first executable `tessikd` on `PATH`. With no candidate at all the
+result is `daemon_unavailable` naming the remedy. An explicitly named option
+or environment path that is missing or not executable is terminal and never
+falls back.
+
+Flow:
+
+- Fast path: `Client::connect`. Any error other than `daemon_unavailable` is
+  returned as is, so a version mismatch never spawns.
+- The runtime and data directories are created at mode `0700` when missing. An
+  existing Tessik-owned directory is restricted to `0700` even if it already
+  existed; an existing directory supplied by the caller keeps its mode.
+- The client opens `runtime_dir/tessikd.spawn.lock` at mode `0600` and takes a
+  non-blocking exclusive lock. The winner re-checks the socket once, then
+  spawns `tessikd` in its own process group with explicit `--socket` and
+  `--data-dir`, `stdin` null, and stdout and stderr appended to
+  `data_dir/daemon.log` (`0600`). Losers only poll and never spawn.
+- The winner and the losers wait for the `contract.version` handshake until
+  the deadline, polling about every 25 ms. A probe that gets a rejected
+  handshake, a version mismatch above all, ends the wait immediately and its
+  error is returned as is. Exit status `75` from the spawned daemon is benign:
+  another instance owns the instance lock, so polling continues.
+- Any other early exit and an exhausted deadline are `daemon_unavailable`; the
+  deadline error names the spawn lock path, and the exit error names the exit
+  status and the daemon log.
+- A spawned daemon survives the client that started it: the client never kills
+  it, and the child is reaped in the background.
+
+```text
+let paths = resolve(None, None, &PathInputs::from_env())?;
+let client = connect_or_spawn(&paths, &SpawnOptions::default()).await?;
+```

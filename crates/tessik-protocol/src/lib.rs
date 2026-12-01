@@ -11,6 +11,7 @@ pub mod method;
 pub mod outcome;
 pub mod paths;
 pub mod session;
+pub mod spawn;
 pub mod tools;
 pub mod wire;
 
@@ -27,6 +28,7 @@ pub use paths::{
     resolve_socket,
 };
 pub use session::SessionId;
+pub use spawn::{DAEMON_BIN_ENV, DEFAULT_SPAWN_DEADLINE, SpawnOptions, connect_or_spawn};
 pub use tools::{TOOL_COUNT, ToolCallParams, ToolDefinition, find as find_tool, tools};
 pub use wire::{ErrorObject, JSONRPC_VERSION, Request, Response};
 
