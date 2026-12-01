@@ -438,14 +438,53 @@ fn volume_create_rm_and_missing_follow_the_network_pattern() {
         json!({"ade-vol": {"labels": {"k": "v"}}})
     );
 
-    let duplicate = harness.run(&["volume", "create", "ade-vol"]);
-    failure(&duplicate, 125, "Error: volume ade-vol already exists");
+    let duplicate = harness.run(&["volume", "create", "--label", "k=w", "ade-vol"]);
+    assert_eq!(
+        success(&duplicate).trim(),
+        "ade-vol",
+        "a duplicate create should print the existing name"
+    );
+    assert_eq!(
+        harness.volumes(),
+        json!({"ade-vol": {"labels": {"k": "v"}}}),
+        "a duplicate create should keep the original record"
+    );
 
     success(&harness.run(&["volume", "rm", "ade-vol"]));
     assert_eq!(harness.volumes(), json!({}));
 
     let missing = harness.run(&["volume", "rm", "ade-vol"]);
     failure(&missing, 125, "Error: no such volume: ade-vol");
+}
+
+#[test]
+fn volume_inspect_prints_stored_labels_and_reports_missing_volumes() {
+    let harness = Harness::new();
+    success(&harness.run(&[
+        "volume",
+        "create",
+        "--label",
+        "dev.tessik.project=ade",
+        "--label",
+        "note=a b;c",
+        "ade-vol",
+    ]));
+
+    let inspected: Value = serde_json::from_str(&success(&harness.run(&[
+        "volume", "inspect", "ade-vol",
+    ])))
+    .expect("volume inspect should be JSON");
+    assert_eq!(
+        inspected,
+        json!([{
+            "Name": "ade-vol",
+            "Driver": "local",
+            "Labels": {"dev.tessik.project": "ade", "note": "a b;c"}
+        }])
+    );
+
+    let missing = harness.run(&["volume", "inspect", "ghost-vol"]);
+    failure(&missing, 125, "Error: no such volume: ghost-vol");
 }
 
 #[test]

@@ -467,8 +467,9 @@ fn volume_command(state: &Path, args: &[String]) -> i32 {
     let path = volumes_path(state);
     match args.first().map(String::as_str) {
         Some("create") => create_volume(&path, &args[1..]),
+        Some("inspect") => inspect_volume(&path, &args[1..]),
         Some("rm") => remove_named(&path, "volume", &args[1..]),
-        _ => fail("usage: volume create|rm ..."),
+        _ => fail("usage: volume create|rm|inspect ..."),
     }
 }
 
@@ -480,12 +481,43 @@ fn create_network(path: &Path, args: &[String]) -> i32 {
     create_labeled(path, "network", name, args)
 }
 
-/// Creates a labeled volume, rejecting a duplicate name.
+/// Creates a labeled volume, treating a duplicate name like Docker.
+///
+/// Creating an existing volume succeeds and prints its name, leaving the
+/// stored record untouched. An engine keyed by lockfile state relies on that
+/// idempotence: labels recorded by an earlier create must not be rewritten.
 fn create_volume(path: &Path, args: &[String]) -> i32 {
     let Some(name) = last_positional(args) else {
         return fail("volume name is required");
     };
-    create_labeled(path, "volume", name, args)
+    let mut document = read_object(path);
+    if document.get(name).is_some() {
+        println!("{name}");
+        return 0;
+    }
+    document[name] = json!({ "labels": labels_object(args) });
+    let code = store_json(path, &document);
+    if code == 0 {
+        println!("{name}");
+    }
+    code
+}
+
+/// Prints the Docker-compatible inspect document for one volume.
+fn inspect_volume(path: &Path, args: &[String]) -> i32 {
+    let Some(name) = last_positional(args) else {
+        return fail("volume name is required");
+    };
+    let document = read_object(path);
+    let Some(record) = document.get(name) else {
+        return fail(format!("no such volume: {name}"));
+    };
+    let labels = record.get("labels").cloned().unwrap_or_else(|| json!({}));
+    println!(
+        "{}",
+        json!([{ "Name": name, "Driver": "local", "Labels": labels }])
+    );
+    0
 }
 
 /// Records `<name>: {"labels": {...}}` in `path`, rejecting duplicates.
