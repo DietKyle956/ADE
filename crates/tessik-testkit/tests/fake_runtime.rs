@@ -117,6 +117,11 @@ impl Harness {
         read_json_or(&self.state.join("volumes.json"), json!({}))
     }
 
+    /// Returns the harness temp root.
+    fn root(&self) -> &Path {
+        self._dir.path()
+    }
+
     /// Returns the state directory as a string for hidden-mode invocations.
     fn state_string(&self) -> String {
         self.state.to_string_lossy().into_owned()
@@ -457,10 +462,10 @@ fn create_records_every_declared_container_field() {
         "ade-net",
         "-p",
         "127.0.0.1::3000",
-        "--mount",
-        "type=bind,source=/tmp/app,target=/app",
-        "--mount",
-        "type=volume,source=ade-vol,target=/data",
+        "-v",
+        "/tmp/app:/app",
+        "-v",
+        "ade-vol:/data",
         "-e",
         "NODE_ENV=development",
         "-w",
@@ -944,4 +949,95 @@ fn stopping_a_never_started_container_records_a_clean_exit() {
     assert_eq!(stopped["exit_code"], json!(0));
     assert_eq!(stopped["holder_pid"], json!(null));
     assert_eq!(stopped["ports"], json!([]));
+}
+
+#[test]
+fn volume_short_form_parses_bind_sources_verbatim_and_named_volumes() {
+    let harness = Harness::new();
+    let source = harness.root().join("data, with space");
+    fs::create_dir_all(&source).expect("bind source should be created");
+    let bind_source = source.to_string_lossy().into_owned();
+    let bind_mount = format!("{bind_source}:/app");
+
+    success(&harness.run(&[
+        "create",
+        "--name",
+        "web",
+        "-v",
+        bind_mount.as_str(),
+        "-v",
+        "ade-vol:/data",
+        "node:20",
+    ]));
+
+    assert_eq!(
+        harness.container("web")["mounts"],
+        json!([
+            {"kind": "bind", "source": bind_source, "target": "/app"},
+            {"kind": "volume", "source": "ade-vol", "target": "/data"}
+        ])
+    );
+}
+
+#[test]
+fn invalid_volume_specification_is_rejected() {
+    let harness = Harness::new();
+
+    let no_target = harness.run(&["create", "--name", "web", "-v", "/src", "node:20"]);
+    failure(&no_target, 125, "Error: invalid volume specification: /src");
+
+    let relative_target =
+        harness.run(&["create", "--name", "web", "-v", "ade-vol:data", "node:20"]);
+    failure(
+        &relative_target,
+        125,
+        "Error: invalid volume specification: ade-vol:data",
+    );
+
+    assert!(
+        !harness.container_file("web").exists(),
+        "a rejected volume spec must not create a container record"
+    );
+}
+
+#[test]
+fn logs_replay_stored_stdout_lines_and_scenario_stderr_lines() {
+    let harness = Harness::new();
+    harness.scenario(json!({
+        "log_lines": {"web": ["listening on 3000"]},
+        "log_stderr_lines": {"web": ["deprecated option", "retrying"]}
+    }));
+    success(&harness.run(&["create", "--name", "web", "node:20"]));
+    success(&harness.run(&[
+        "create",
+        "--name",
+        "api",
+        "--label",
+        "dev.tessik.service=web",
+        "node:20",
+    ]));
+
+    for name in ["web", "api"] {
+        let output = harness.run(&["logs", name]);
+        assert_eq!(success(&output), "listening on 3000\n");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "deprecated option\nretrying\n"
+        );
+    }
+}
+
+#[test]
+fn failing_setup_scenario_returns_the_configured_failure() {
+    let harness = Harness::new();
+    harness.scenario(json!({"exec_failures": [
+        {"match": ["npm", "ci"], "exit_code": 1, "stdout": "", "stderr": "install failed"}
+    ]}));
+    success(&harness.run(&["create", "--name", "web", "node:20"]));
+    success(&harness.run(&["start", "web"]));
+
+    let setup = harness.run(&["exec", "web", "npm", "ci"]);
+
+    assert_eq!(setup.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&setup.stderr), "install failed");
 }

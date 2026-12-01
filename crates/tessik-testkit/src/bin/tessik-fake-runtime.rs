@@ -92,7 +92,7 @@ fn run(command: &str, args: &[String], scenario: &Scenario) -> i32 {
         "stop" => with_state(|state| stop_container(state, args)),
         "rm" => with_state(|state| remove_container(state, args)),
         "exec" => with_state(|state| exec_container(state, args, scenario)),
-        "logs" => with_state(|state| logs_container(state, args)),
+        "logs" => with_state(|state| logs_container(state, args, scenario)),
         "pull" => match scenario.pull_failure() {
             Some((code, stdout, stderr)) => emit(code, &stdout, &stderr),
             None => 0,
@@ -209,15 +209,24 @@ impl Scenario {
             .unwrap_or_default()
     }
 
-    /// Returns the preloaded log lines for a container.
-    ///
-    /// A scenario keys logs either by container name or by the container's
-    /// `dev.tessik.service` label value; the name wins when both match.
+    /// Returns the preloaded stdout log lines for a container.
     fn log_lines(&self, name: &str, labels: &Map<String, Value>) -> Vec<String> {
-        let Some(entries) = self.value.get("log_lines").and_then(Value::as_object) else {
+        self.lines_for("log_lines", name, labels)
+    }
+
+    /// Returns the preloaded stderr log lines for a container.
+    fn log_stderr_lines(&self, name: &str, labels: &Map<String, Value>) -> Vec<String> {
+        self.lines_for("log_stderr_lines", name, labels)
+    }
+
+    /// Returns a scenario log list keyed by container name or service label.
+    ///
+    /// The container name wins when both name and label match.
+    fn lines_for(&self, key: &str, name: &str, labels: &Map<String, Value>) -> Vec<String> {
+        let Some(entries) = self.value.get(key).and_then(Value::as_object) else {
             return Vec::new();
         };
-        let key = if entries.contains_key(name) {
+        let lookup = if entries.contains_key(name) {
             Some(name.to_owned())
         } else {
             labels
@@ -225,7 +234,8 @@ impl Scenario {
                 .and_then(Value::as_str)
                 .map(str::to_owned)
         };
-        key.and_then(|key| entries.get(&key))
+        lookup
+            .and_then(|lookup| entries.get(&lookup))
             .and_then(Value::as_array)
             .map(|lines| {
                 lines
@@ -610,16 +620,15 @@ fn create_container(state: &Path, args: &[String], scenario: &Scenario) -> i32 {
                 ports.push(json!({ "container": value, "host": Value::Null }));
             }
             index += 1;
-        } else if arg == "--mount" {
-            if let Some(mount) = args.get(index + 1).and_then(|spec| parse_mount_spec(spec)) {
-                mounts.push(mount);
+        } else if arg == "-v" {
+            let Some(spec) = args.get(index + 1) else {
+                return fail("invalid volume specification: <missing>");
+            };
+            match parse_volume_spec(spec) {
+                Ok(mount) => mounts.push(mount),
+                Err(message) => return fail(message),
             }
             index += 2;
-        } else if let Some(spec) = arg.strip_prefix("--mount=") {
-            if let Some(mount) = parse_mount_spec(spec) {
-                mounts.push(mount);
-            }
-            index += 1;
         } else if arg == "-e" || arg == "--env" {
             if let Some(value) = args.get(index + 1) {
                 insert_pair(&mut env, value);
@@ -683,26 +692,28 @@ fn parse_port_spec(spec: &str) -> Option<u16> {
     spec.rsplit(':').next()?.split('/').next()?.parse().ok()
 }
 
-/// Parses a `--mount type=...,source=...,target=...` spec.
-fn parse_mount_spec(spec: &str) -> Option<Value> {
-    let mut kind = None;
-    let mut source = None;
-    let mut target = None;
-    for field in spec.split(',') {
-        let Some((key, value)) = field.split_once('=') else {
-            continue;
-        };
-        match key {
-            "type" => kind = Some(value.to_owned()),
-            "source" => source = Some(value.to_owned()),
-            "target" => target = Some(value.to_owned()),
-            _ => {}
-        }
+/// Parses a `-v <source>:<target>` volume specification.
+///
+/// The split happens at the last colon so a source may contain colons. A
+/// source starting with `/` is a bind mount; anything else is a named volume.
+/// The target must be an absolute container path.
+fn parse_volume_spec(spec: &str) -> Result<Value, String> {
+    let invalid = || format!("invalid volume specification: {spec}");
+    let Some((source, target)) = spec.rsplit_once(':') else {
+        return Err(invalid());
+    };
+    if source.is_empty() || !target.starts_with('/') {
+        return Err(invalid());
     }
-    Some(json!({
-        "kind": kind?,
-        "source": source?,
-        "target": target?
+    let kind = if source.starts_with('/') {
+        "bind"
+    } else {
+        "volume"
+    };
+    Ok(json!({
+        "kind": kind,
+        "source": source,
+        "target": target
     }))
 }
 
@@ -760,7 +771,7 @@ const HOLDER_LIFETIME: Duration = Duration::from_secs(120);
 /// How often a holder checks for its stop marker.
 const HOLDER_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// How long a stop waits for a holder to release its ports.
-const HOLDER_STOP_TIMEOUT: Duration = Duration::from_secs(1);
+const HOLDER_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often a stop re-checks for the released port document.
 const HOLDER_STOP_POLL: Duration = Duration::from_millis(5);
 /// The log line a simulated crash appends to the container.
@@ -997,20 +1008,24 @@ fn emit(code: i32, stdout: &str, stderr: &str) -> i32 {
     code
 }
 
-/// Prints a container's stored log lines, joined by newlines.
-fn logs_container(state: &Path, args: &[String]) -> i32 {
+/// Prints a container's stored stdout lines and its scenario stderr lines.
+fn logs_container(state: &Path, args: &[String], scenario: &Scenario) -> i32 {
     let Some(name) = last_positional(args) else {
         return fail("container name is required");
     };
     let Some(container) = load_container(state, name) else {
         return fail(format!("no such container: {name}"));
     };
-    let Some(entries) = container["logs"].as_array() else {
-        return 0;
-    };
-    let lines: Vec<&str> = entries.iter().filter_map(Value::as_str).collect();
-    if !lines.is_empty() {
-        println!("{}", lines.join("\n"));
+    if let Some(entries) = container["logs"].as_array() {
+        let lines: Vec<&str> = entries.iter().filter_map(Value::as_str).collect();
+        if !lines.is_empty() {
+            println!("{}", lines.join("\n"));
+        }
+    }
+    let empty = Map::new();
+    let labels = container["labels"].as_object().unwrap_or(&empty);
+    for line in scenario.log_stderr_lines(name, labels) {
+        eprintln!("{line}");
     }
     0
 }
