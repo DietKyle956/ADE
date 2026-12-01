@@ -458,6 +458,26 @@ fn volume_create_rm_and_missing_follow_the_network_pattern() {
 }
 
 #[test]
+fn volume_create_conflict_scenario_matches_podman() {
+    let harness = Harness::new();
+
+    success(&harness.run(&["volume", "create", "--label", "k=v", "ade-vol"]));
+    harness.scenario(json!({ "volume_create_conflicts": true }));
+
+    let conflict = harness.run(&["volume", "create", "--label", "k=w", "ade-vol"]);
+    failure(
+        &conflict,
+        125,
+        "Error: volume with name ade-vol already exists: volume already exists",
+    );
+    assert_eq!(
+        harness.volumes(),
+        json!({"ade-vol": {"labels": {"k": "v"}}}),
+        "a conflicting create should keep the original record"
+    );
+}
+
+#[test]
 fn volume_inspect_prints_stored_labels_and_reports_missing_volumes() {
     let harness = Harness::new();
     success(&harness.run(&[

@@ -85,7 +85,7 @@ fn run(command: &str, args: &[String], scenario: &Scenario) -> i32 {
             0
         }
         "network" => with_state(|state| network_command(state, args)),
-        "volume" => with_state(|state| volume_command(state, args)),
+        "volume" => with_state(|state| volume_command(state, args, scenario)),
         "create" => with_state(|state| create_container(state, args, scenario)),
         "inspect" => with_state(|state| inspect_container(state, args)),
         "start" => with_state(|state| start_container(state, args, scenario)),
@@ -463,10 +463,10 @@ fn network_command(state: &Path, args: &[String]) -> i32 {
 }
 
 /// Dispatches `volume` subcommands.
-fn volume_command(state: &Path, args: &[String]) -> i32 {
+fn volume_command(state: &Path, args: &[String], scenario: &Scenario) -> i32 {
     let path = volumes_path(state);
     match args.first().map(String::as_str) {
-        Some("create") => create_volume(&path, &args[1..]),
+        Some("create") => create_volume(&path, &args[1..], scenario),
         Some("inspect") => inspect_volume(&path, &args[1..]),
         Some("rm") => remove_named(&path, "volume", &args[1..]),
         _ => fail("usage: volume create|rm|inspect ..."),
@@ -486,12 +486,20 @@ fn create_network(path: &Path, args: &[String]) -> i32 {
 /// Creating an existing volume succeeds and prints its name, leaving the
 /// stored record untouched. An engine keyed by lockfile state relies on that
 /// idempotence: labels recorded by an earlier create must not be rewritten.
-fn create_volume(path: &Path, args: &[String]) -> i32 {
+/// The `volume_create_conflicts` scenario switches to Podman's behaviour
+/// instead: a duplicate name fails with exit 125 and an `already exists`
+/// message, which the driver must tolerate.
+fn create_volume(path: &Path, args: &[String], scenario: &Scenario) -> i32 {
     let Some(name) = last_positional(args) else {
         return fail("volume name is required");
     };
     let mut document = read_object(path);
     if document.get(name).is_some() {
+        if scenario.flag("volume_create_conflicts") {
+            return fail(format!(
+                "volume with name {name} already exists: volume already exists"
+            ));
+        }
         println!("{name}");
         return 0;
     }

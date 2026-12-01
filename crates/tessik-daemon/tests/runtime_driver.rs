@@ -369,6 +369,35 @@ async fn network_and_volume_create_include_the_managed_label() {
 }
 
 #[tokio::test]
+async fn create_volume_tolerates_an_existing_volume() {
+    let fake = FakeRuntime::new().expect("fake runtime should initialize");
+    let runtime = override_runtime(&fake).await;
+    let labels = Labels::new();
+
+    runtime
+        .create_volume("cache", &labels)
+        .await
+        .expect("volume create should succeed");
+    fake.scenario(json!({ "volume_create_conflicts": true }))
+        .expect("scenario should be written");
+
+    runtime
+        .create_volume("cache", &labels)
+        .await
+        .expect("an already existing volume is desired state, not a failure");
+
+    let document: serde_json::Value = serde_json::from_slice(
+        &fs::read(fake.state_dir().join("volumes.json")).expect("state document should exist"),
+    )
+    .expect("state document should be JSON");
+    assert_eq!(
+        document,
+        json!({"cache": {"labels": {MANAGED_LABEL: MANAGED_VALUE}}}),
+        "the existing cache volume should stay the only recorded volume"
+    );
+}
+
+#[tokio::test]
 async fn volume_exists_tracks_create_and_remove() {
     let fake = FakeRuntime::new().expect("fake runtime should initialize");
     let runtime = override_runtime(&fake).await;
