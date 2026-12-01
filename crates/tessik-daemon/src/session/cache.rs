@@ -152,10 +152,7 @@ impl SetupCache {
     /// marker a later Session trusts; a failure to remove it fails the call,
     /// because a marker left behind could otherwise be trusted against a
     /// cache volume that no longer holds the setup result.
-    pub(crate) async fn completion_intact(
-        &self,
-        runtime: &Runtime,
-    ) -> Result<bool, RuntimeError> {
+    pub(crate) async fn completion_intact(&self, runtime: &Runtime) -> Result<bool, RuntimeError> {
         if !self.has_marker() {
             return Ok(false);
         }

@@ -302,15 +302,13 @@ pub(crate) async fn provision(
         // vanished while removal failed, or a marker outlived a failed rerun),
         // a later Session could trust this key against partial cache state.
         // Clear it now and fail provisioning when it cannot be cleared.
-        plan.cache
-            .invalidate()
-            .map_err(|error| {
-                failure(
-                    "cache",
-                    Some(runs[app_index].service.name.clone()),
-                    RuntimeError::io("cache invalidate", error),
-                )
-            })?;
+        plan.cache.invalidate().map_err(|error| {
+            failure(
+                "cache",
+                Some(runs[app_index].service.name.clone()),
+                RuntimeError::io("cache invalidate", error),
+            )
+        })?;
 
         let setup = &config.setup;
         match runtime
