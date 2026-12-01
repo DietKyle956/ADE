@@ -98,15 +98,20 @@ async fn container_setup_cache_skips_unchanged_lockfiles_and_reruns_after_change
         .expect("canonical Workspace path is UTF-8")
         .to_owned();
 
-    // The testkit clears the child environment; runtime detection needs PATH.
+    // Pin the daemon to the engine the test uses: detection inside the
+    // daemon's cleared environment can otherwise choose a different engine.
+    let engine = resolve_engine();
     let daemon = TestDaemon::spawn_with(TestDaemonConfig {
         paths: DaemonPaths::Flags,
         daemon_binary: None,
         cli_binary: None,
-        env: vec![(
-            OsString::from("PATH"),
-            std::env::var_os("PATH").unwrap_or_default(),
-        )],
+        env: vec![
+            (
+                OsString::from("PATH"),
+                std::env::var_os("PATH").unwrap_or_default(),
+            ),
+            (OsString::from("TESSIK_RUNTIME"), OsString::from(&engine)),
+        ],
     })
     .await
     .expect("spawn tessikd");
@@ -117,7 +122,6 @@ async fn container_setup_cache_skips_unchanged_lockfiles_and_reruns_after_change
         .await
         .expect("connect typed client")
         .with_timeout(Duration::from_secs(300));
-    let engine = resolve_engine();
 
     let runs_file = workspace.path().join(SETUP_RUNS_FILE);
 
@@ -227,8 +231,10 @@ async fn container_supervisor_restarts_a_killed_app() {
         .expect("canonical Workspace path is UTF-8")
         .to_owned();
 
-    // The testkit clears the child environment; runtime detection needs PATH.
+    // Pin the daemon to the engine the test uses: detection inside the
+    // daemon's cleared environment can otherwise choose a different engine.
     // A short health interval keeps the post-kill sample prompt.
+    let engine = resolve_engine();
     let daemon = TestDaemon::spawn_with(TestDaemonConfig {
         paths: DaemonPaths::Flags,
         daemon_binary: None,
@@ -238,6 +244,7 @@ async fn container_supervisor_restarts_a_killed_app() {
                 OsString::from("PATH"),
                 std::env::var_os("PATH").unwrap_or_default(),
             ),
+            (OsString::from("TESSIK_RUNTIME"), OsString::from(&engine)),
             (
                 OsString::from("TESSIK_HEALTH_INTERVAL_MS"),
                 OsString::from("200"),
@@ -253,7 +260,6 @@ async fn container_supervisor_restarts_a_killed_app() {
         .await
         .expect("connect typed client")
         .with_timeout(Duration::from_secs(300));
-    let engine = resolve_engine();
 
     let session = create_ready_session(&client, &workspace_path).await;
     assert_ready_app(&session);
@@ -581,16 +587,21 @@ async fn wait_for_log(path: &Path, needle: &str) -> String {
     }
 }
 
-/// Resolves the engine the daemon would use, failing loudly when none works.
+/// Resolves the engine both the test and the daemon will use.
 ///
-/// Mirrors detection: `TESSIK_RUNTIME` wins when set and non-empty, otherwise
-/// `podman` is preferred over `docker`, echoing the engine's stderr on failure.
+/// `TESSIK_RUNTIME` wins when set and non-empty; otherwise `docker` is
+/// preferred over `podman`. The preference differs from daemon detection on
+/// purpose: the daemon runs with a cleared environment, so a rootless Podman
+/// that answers `info` here can still fall back to Docker inside the daemon.
+/// Pinning the daemon to the engine the test resolved keeps container names,
+/// labels, and `ps` results on one engine. `info` (not `--version`) proves the
+/// engine can actually serve.
 fn resolve_engine() -> String {
     if let Some(runtime) = std::env::var_os("TESSIK_RUNTIME")
         && !runtime.is_empty()
     {
         let runtime = runtime.to_string_lossy().into_owned();
-        match Command::new(&runtime).arg("--version").output() {
+        match Command::new(&runtime).arg("info").output() {
             Ok(output) if output.status.success() => return runtime,
             Ok(output) => panic!(
                 "TESSIK_RUNTIME `{runtime}` is unusable: {}",
@@ -601,8 +612,8 @@ fn resolve_engine() -> String {
     }
 
     let mut failures = Vec::new();
-    for candidate in ["podman", "docker"] {
-        match Command::new(candidate).arg("--version").output() {
+    for candidate in ["docker", "podman"] {
+        match Command::new(candidate).arg("info").output() {
             Ok(output) if output.status.success() => return candidate.to_owned(),
             Ok(output) => failures.push(format!(
                 "{candidate}: {}",
@@ -612,7 +623,7 @@ fn resolve_engine() -> String {
         }
     }
     panic!(
-        "no usable container runtime; set TESSIK_RUNTIME or install podman/docker ({})",
+        "no usable container runtime; set TESSIK_RUNTIME or install docker/podman ({})",
         failures.join("; ")
     );
 }
