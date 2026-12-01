@@ -21,13 +21,13 @@ pub use error::{ErrorCode, ProtocolError};
 pub use frame::{FrameError, MAX_FRAME_SIZE, read_frame, write_frame};
 pub use logging::{LOG_FILTER_ENV, init_logging};
 pub use method::Method;
-pub use outcome::{NOT_IMPLEMENTED, Outcome, ToolError};
+pub use outcome::{NOT_IMPLEMENTED, Outcome, ToolError, UNKNOWN_SESSION, UNKNOWN_TOOL};
 pub use paths::{
     DataPath, PathError, PathInputs, ResolvedPaths, SocketPath, resolve, resolve_data_dir,
     resolve_socket,
 };
 pub use session::SessionId;
-pub use tools::{ToolDefinition, tools};
+pub use tools::{TOOL_COUNT, ToolCallParams, ToolDefinition, find as find_tool, tools};
 pub use wire::{ErrorObject, JSONRPC_VERSION, Request, Response};
 
 /// Semver of this contract crate.
