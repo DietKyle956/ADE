@@ -34,9 +34,9 @@ use tessik_protocol::paths::{INSTANCE_LOCK_FILE, PID_FILE};
 use tessik_protocol::tools::SESSION_CREATE_TOOL;
 use tessik_protocol::{
     ContractVersion, ContractVersionParams, ErrorCode, ExecParams, FrameError, INVALID_ARGUMENTS,
-    Method, NOT_IMPLEMENTED, Outcome, PathInputs, Request, Response, SessionCreateParams,
-    SessionEndParams, ToolCallParams, ToolError, UNKNOWN_TOOL, find_tool, init_logging, read_frame,
-    resolve, tools, write_frame,
+    Method, NOT_IMPLEMENTED, Outcome, PathInputs, Request, Response, ServiceRestartParams,
+    SessionCreateParams, SessionEndParams, ToolCallParams, ToolError, UNKNOWN_TOOL, find_tool,
+    init_logging, read_frame, resolve, tools, write_frame,
 };
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedWriteHalf;
@@ -73,7 +73,7 @@ pub const EXIT_ALREADY_RUNNING: i32 = tessik_protocol::EXIT_ALREADY_RUNNING;
 /// locking, so this state adds none.
 struct DaemonState {
     /// Session lifecycle service behind `session.create`, `session.end`, and
-    /// the `exec` Tool.
+    /// the `exec` and `service_restart` Tools.
     sessions: Sessions,
 }
 
@@ -898,8 +898,8 @@ fn typed_envelope<T: Serialize>(id: u64, method: Method, outcome: Outcome<T>) ->
 /// session rule, then `session_end` (which ends even an unknown id), then the
 /// session lookup every other Session-taking Tool needs, and only then the Tool
 /// handler, so an unknown Tool reports `unknown_tool` even when its Session is
-/// also unknown. `session_end` and `exec` are the landed Session-taking Tools;
-/// the rest report `not_implemented`.
+/// also unknown. `session_end`, `exec`, and `service_restart` are the landed
+/// Session-taking Tools; the rest report `not_implemented`.
 async fn tools_call(request: &Request, state: &DaemonState) -> Response {
     let params = match ToolCallParams::from_value(request.params.clone()) {
         Ok(params) => params,
@@ -958,6 +958,23 @@ async fn tools_call(request: &Request, state: &DaemonState) -> Response {
                 request.id,
                 Method::ToolsCall,
                 state.sessions.exec(session_id, &exec).await,
+            );
+        }
+        if tool.name == "service_restart" {
+            let restart = match ServiceRestartParams::from_arguments(&params.arguments) {
+                Ok(restart) => restart,
+                Err(error) => {
+                    return domain_error(
+                        request.id,
+                        Method::ToolsCall,
+                        ToolError::with_data(INVALID_ARGUMENTS, error.to_string(), error.data()),
+                    );
+                }
+            };
+            return typed_envelope(
+                request.id,
+                Method::ToolsCall,
+                state.sessions.restart(session_id, &restart).await,
             );
         }
         return tool_not_implemented(request.id, tool.name);

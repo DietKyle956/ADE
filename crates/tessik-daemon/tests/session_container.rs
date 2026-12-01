@@ -427,6 +427,121 @@ async fn container_exec_returns_stdout_stderr_and_exit_code() {
     daemon.shutdown().await.expect("shut tessikd down");
 }
 
+#[tokio::test]
+#[ignore = "requires container runtime"]
+async fn container_restart_app_after_lockfile_change_reruns_setup_and_becomes_ready() {
+    let workspace = Workspace::new().expect("create fixture Workspace");
+    workspace
+        .write("tessik.toml", WORKSPACE_CONFIG)
+        .expect("write tessik.toml");
+    workspace
+        .write(LOCKFILE, LOCKFILE_CONTENTS)
+        .expect("write package-lock.json");
+    allow_container_writes(&workspace);
+    let workspace_path = workspace
+        .path()
+        .to_str()
+        .expect("Workspace path is UTF-8")
+        .to_owned();
+    // The daemon keys the cache by the canonical path, so cleanup must too.
+    let canonical_workspace = std::fs::canonicalize(workspace.path())
+        .expect("canonicalize the fixture Workspace")
+        .to_str()
+        .expect("canonical Workspace path is UTF-8")
+        .to_owned();
+
+    // Pin the daemon to the engine the test uses: detection inside the
+    // daemon's cleared environment can otherwise choose a different engine.
+    let engine = resolve_engine();
+    let daemon = TestDaemon::spawn_with(TestDaemonConfig {
+        paths: DaemonPaths::Flags,
+        daemon_binary: None,
+        cli_binary: None,
+        env: vec![
+            (
+                OsString::from("PATH"),
+                std::env::var_os("PATH").unwrap_or_default(),
+            ),
+            (OsString::from("TESSIK_RUNTIME"), OsString::from(&engine)),
+        ],
+    })
+    .await
+    .expect("spawn tessikd");
+
+    // `session.create` may pull an image and wait out the readiness deadline
+    // (180 s by default), far beyond the client's 30 s request deadline, and
+    // the restart below re-provisions the app container inside one request.
+    let client = Client::connect(daemon.socket_path())
+        .await
+        .expect("connect typed client")
+        .with_timeout(Duration::from_secs(300));
+
+    let session = create_ready_session(&client, &workspace_path).await;
+    assert_ready_app(&session);
+
+    let runs_file = workspace.path().join(SETUP_RUNS_FILE);
+    assert_eq!(
+        count_lines(&runs_file),
+        1,
+        "setup should have run exactly once on a cold cache; {}",
+        runs_file.display()
+    );
+
+    // A changed lockfile changes the setup cache key, so restarting the app
+    // Service must re-provision its container with the new cache volumes and
+    // rerun setup before readiness reports it satisfied.
+    workspace
+        .write(LOCKFILE, LOCKFILE_CONTENTS_CHANGED)
+        .expect("rewrite package-lock.json");
+    let restarted: Outcome<ServiceStatus> = client
+        .request(
+            Method::ToolsCall,
+            serde_json::json!({
+                "name": "service_restart",
+                "session_id": session.session_id,
+                "arguments": {"service": APP_SERVICE},
+            }),
+        )
+        .await
+        .expect("tools.call service_restart response");
+    let restarted = restarted.into_data().unwrap_or_else(|error| {
+        panic!(
+            "service_restart of `{APP_SERVICE}` failed: {}: {}\n{:?}",
+            error.code, error.message, error.data
+        )
+    });
+    assert_eq!(
+        restarted.name, APP_SERVICE,
+        "service_restart reported a different Service: {restarted:?}"
+    );
+    assert_eq!(
+        restarted.state,
+        ServiceState::Ready,
+        "restarted Service is not ready: {restarted:?}"
+    );
+    assert_eq!(
+        count_lines(&runs_file),
+        2,
+        "setup should have rerun after the lockfile changed; {}",
+        runs_file.display()
+    );
+    let restarted_log = session_log_path(&daemon, session.session_id);
+    let log = wait_for_log(&restarted_log, SETUP_MARKER).await;
+    assert!(
+        log.contains(SETUP_MARKER),
+        "setup output missing after the restart; {}: {log:?}",
+        restarted_log.display()
+    );
+
+    end_session(&client, session.session_id).await;
+
+    // Cache volumes outlive Sessions by design, so the test owns their removal.
+    remove_workspace_cache_volumes(&engine, &canonical_workspace);
+
+    client.close().await;
+    daemon.shutdown().await.expect("shut tessikd down");
+}
+
 /// Lets the container's unprivileged user write inside the fixture Workspace.
 ///
 /// The app image runs as a non-root user while the temp directory is owned by

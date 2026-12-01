@@ -9,7 +9,9 @@
 //! one background supervisor per Service that is not already failed. `end`
 //! stops those supervisors, removes the Environment best-effort, and leaves
 //! the recorded logs on disk. `exec` runs one command in a live Session's app
-//! container and reports its bounded output.
+//! container and reports its bounded output. `restart` recreates one named
+//! Service, rerunning setup only when the app Service's cache key changed, and
+//! waits for it under the Session readiness deadline.
 //!
 //! The registry lock is a synchronous mutex and is never held across an
 //! `.await`; each Session carries its own asynchronous lifecycle lock, which
@@ -21,6 +23,7 @@ mod logs;
 mod provision;
 mod readiness;
 mod registry;
+mod restart;
 mod supervision;
 mod teardown;
 
@@ -195,6 +198,8 @@ impl Sessions {
                 container: plan.container(&app.name),
                 working_dir: config.setup.working_dir.clone(),
             },
+            config.clone(),
+            plan.clone(),
         ));
         // Take the lifecycle lock before publishing the entry, so a concurrent
         // `end` cannot tear down a half-built Environment.
