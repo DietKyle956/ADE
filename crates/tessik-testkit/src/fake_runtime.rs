@@ -218,6 +218,29 @@ impl FakeRuntime {
         })
     }
 
+    /// Runs the fake runtime binary with `args` as a black-box CLI invocation.
+    ///
+    /// Unlike [`FakeRuntime::control`], the arguments are passed through
+    /// unchanged, so a test can drive any public runtime command against this
+    /// state root: for example `&["rm", "-f", container]` removes a container
+    /// the way an operator would, and the invocation is traced normally.
+    pub fn run(&self, args: &[&str]) -> Result<Output, TestkitError> {
+        let mut command = Command::new(&self.binary);
+        command
+            .args(args)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (key, value) in self.env() {
+            command.env(key, value);
+        }
+        command.output().map_err(|source| TestkitError::Spawn {
+            name: format!("{FAKE_RUNTIME_BINARY} {}", args.join(" ")),
+            source,
+        })
+    }
+
     /// Reads the host port the holder published for `container_port`/tcp.
     pub fn container_port(
         &self,

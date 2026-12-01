@@ -28,14 +28,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use clap::Parser;
+use serde::Serialize;
 use serde_json::{Value, json};
 use tessik_protocol::paths::{INSTANCE_LOCK_FILE, PID_FILE};
 use tessik_protocol::tools::SESSION_CREATE_TOOL;
 use tessik_protocol::{
-    ContractVersion, ContractVersionParams, ErrorCode, FrameError, Method, NOT_IMPLEMENTED,
-    Outcome, PathInputs, Request, Response, SessionCreateParams, SessionData, SessionEndParams,
-    ToolCallParams, ToolError, UNKNOWN_SESSION, UNKNOWN_TOOL, find_tool, init_logging, read_frame,
-    resolve, tools, write_frame,
+    ContractVersion, ContractVersionParams, ErrorCode, ExecParams, FrameError, INVALID_ARGUMENTS,
+    Method, NOT_IMPLEMENTED, Outcome, PathInputs, Request, Response, SessionCreateParams,
+    SessionEndParams, ToolCallParams, ToolError, UNKNOWN_SESSION, UNKNOWN_TOOL, find_tool,
+    init_logging, read_frame, resolve, tools, write_frame,
 };
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedWriteHalf;
@@ -71,7 +72,8 @@ pub const EXIT_ALREADY_RUNNING: i32 = tessik_protocol::EXIT_ALREADY_RUNNING;
 /// on one connection is visible to the others. The session store owns its own
 /// locking, so this state adds none.
 struct DaemonState {
-    /// Session lifecycle service behind `session.create` and `session.end`.
+    /// Session lifecycle service behind `session.create`, `session.end`, and
+    /// the `exec` Tool.
     sessions: Sessions,
 }
 
@@ -840,7 +842,7 @@ async fn session_create(request: &Request, state: &DaemonState) -> Response {
         }
     };
 
-    session_envelope(
+    typed_envelope(
         request.id,
         Method::SessionCreate,
         state.sessions.create(&params).await,
@@ -863,19 +865,20 @@ async fn session_end(request: &Request, state: &DaemonState) -> Response {
         }
     };
 
-    session_envelope(
+    typed_envelope(
         request.id,
         Method::SessionEnd,
         state.sessions.end(&params).await,
     )
 }
 
-/// Serializes a typed session outcome as the JSON-RPC result of a method.
+/// Serializes a typed outcome as the JSON-RPC result of a method.
 ///
-/// The session methods carry [`SessionData`] rather than a free-form [`Value`],
-/// so this mirrors [`tool_envelope`] for that concrete payload instead of
-/// converting through JSON twice.
-fn session_envelope(id: u64, method: Method, outcome: Outcome<SessionData>) -> Response {
+/// Session methods carry `SessionData` and `exec` carries `ExecData`,
+/// neither of which is a free-form [`Value`], so this mirrors
+/// [`tool_envelope`] for those concrete payloads instead of converting through
+/// JSON twice.
+fn typed_envelope<T: Serialize>(id: u64, method: Method, outcome: Outcome<T>) -> Response {
     match serde_json::to_value(outcome) {
         Ok(result) => Response::success(id, result),
         Err(error) => Response::error(
@@ -892,9 +895,11 @@ fn session_envelope(id: u64, method: Method, outcome: Outcome<SessionData>) -> R
 /// Validates a `tools.call` request and routes it to its Tool.
 ///
 /// The order is part of the contract: params, then the Tool lookup, then the
-/// session rule, then `session_end` (which ends even an unknown id), and only
-/// for every other Session-taking Tool the session lookup, so an unknown Tool
-/// reports `unknown_tool` even when its Session is also unknown.
+/// session rule, then `session_end` (which ends even an unknown id), then the
+/// session lookup every other Session-taking Tool needs, and only then the Tool
+/// handler, so an unknown Tool reports `unknown_tool` even when its Session is
+/// also unknown. `session_end` and `exec` are the landed Session-taking Tools;
+/// the rest report `not_implemented`.
 async fn tools_call(request: &Request, state: &DaemonState) -> Response {
     let params = match ToolCallParams::from_value(request.params.clone()) {
         Ok(params) => params,
@@ -921,12 +926,11 @@ async fn tools_call(request: &Request, state: &DaemonState) -> Response {
                 format!("tool {} requires a session_id", tool.name),
             );
         };
-        // `session_end` is the only Session-taking Tool whose Feature landed,
-        // so it reaches the store before the lookup and ends an unknown id
-        // cleanly instead of reporting `unknown_session`.
+        // `session_end` ends even an unknown id, so it reaches the store
+        // before the session lookup instead of reporting `unknown_session`.
         if tool.name == "session_end" {
             let params = SessionEndParams { session_id };
-            return session_envelope(
+            return typed_envelope(
                 request.id,
                 Method::ToolsCall,
                 state.sessions.end(&params).await,
@@ -941,6 +945,27 @@ async fn tools_call(request: &Request, state: &DaemonState) -> Response {
                     format!("unknown session: {session_id}"),
                     json!({ "session_id": session_id.to_string() }),
                 ),
+            );
+        }
+        if tool.name == "exec" {
+            let exec = match ExecParams::from_arguments(&params.arguments) {
+                Ok(exec) => exec,
+                Err(error) => {
+                    return domain_error(
+                        request.id,
+                        Method::ToolsCall,
+                        ToolError::with_data(
+                            INVALID_ARGUMENTS,
+                            error.to_string(),
+                            json!({ "argument": error.argument, "detail": error.detail }),
+                        ),
+                    );
+                }
+            };
+            return typed_envelope(
+                request.id,
+                Method::ToolsCall,
+                state.sessions.exec(session_id, &exec).await,
             );
         }
         return tool_not_implemented(request.id, tool.name);
@@ -974,7 +999,7 @@ async fn tools_call(request: &Request, state: &DaemonState) -> Response {
         }
     };
 
-    session_envelope(
+    typed_envelope(
         request.id,
         Method::ToolsCall,
         state.sessions.create(&create).await,

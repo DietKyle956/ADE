@@ -186,6 +186,15 @@ static TOOLS: LazyLock<[ToolDefinition; TOOL_COUNT]> = LazyLock::new(|| {
                 json!({
                     "command": { "type": "string" },
                     "args": { "type": "array", "items": { "type": "string" } },
+                    "working_dir": {
+                        "type": "string",
+                        "description": "Working directory; defaults to the workspace setup working directory.",
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Command deadline in milliseconds.",
+                    },
                 }),
                 &["command"],
             ),

@@ -67,6 +67,10 @@ pub(crate) struct Entry {
     pub(crate) workspace: String,
     /// Optional Session label reported on every result.
     pub(crate) name: Option<String>,
+    /// Container name of the app Service, the target of `exec`.
+    pub(crate) app_container: String,
+    /// Working directory `exec` uses when the call does not name one.
+    pub(crate) working_dir: String,
     state: Arc<AsyncMutex<EntryState>>,
     ended: AtomicBool,
     /// Background health supervision tasks, one per Service.
@@ -75,10 +79,17 @@ pub(crate) struct Entry {
 
 impl Entry {
     /// Registers a new Session in the provisioning phase.
-    pub(crate) fn new(workspace: String, name: Option<String>) -> Self {
+    pub(crate) fn new(
+        workspace: String,
+        name: Option<String>,
+        app_container: String,
+        working_dir: String,
+    ) -> Self {
         Self {
             workspace,
             name,
+            app_container,
+            working_dir,
             state: Arc::new(AsyncMutex::new(EntryState {
                 phase: Phase::Provisioning,
                 resources: Resources::default(),
@@ -90,6 +101,11 @@ impl Entry {
             ended: AtomicBool::new(false),
             supervisors: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Returns the app container and default working directory for `exec`.
+    pub(crate) fn exec_target(&self) -> (&str, &str) {
+        (&self.app_container, &self.working_dir)
     }
 
     /// Locks this Session's lifecycle state.

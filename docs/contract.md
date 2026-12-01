@@ -399,8 +399,10 @@ stable order below.
 An empty required list means the Tool accepts no arguments; `arguments` is
 still required by `tools.call` and is then `{}`. `session_create` requires an
 absolute `workspace` path and accepts an optional `name` string; `snapshot`
-accepts an optional `name` string; and `exec` accepts an optional `args` array
-of strings. Every schema sets `"additionalProperties": false`.
+accepts an optional `name` string; and `exec` requires a non-empty `command`
+and accepts an optional `args` array of strings, an optional `working_dir`
+string, and an optional positive-integer `timeout_ms`. Every schema sets
+`"additionalProperties": false`.
 
 One catalog entry on the wire:
 
@@ -443,6 +445,8 @@ params shape (invalid_params protocol error)
   -> Session-id rule (invalid_params protocol error)
   -> session_create and session_end (handled)
   -> unknown Session for every other Tool (unknown_session domain error)
+  -> exec argument validation (invalid_arguments domain error)
+  -> exec in the app container (ok result, or exec_failed domain error)
   -> known Tool whose Feature has not landed (not_implemented domain error)
 ```
 
@@ -458,11 +462,13 @@ params shape (invalid_params protocol error)
   `invalid_params`.
 - Handled Tools: `session_create` takes `workspace` and optional `name` from
   `arguments` and runs the `session.create` handler. `session_end` runs the
-  `session.end` handler. Both answer the Session envelope.
+  `session.end` handler. Both answer the Session envelope. `exec` validates
+  its arguments and runs the command in the app container, as described in
+  [exec](#exec).
 - Unknown Session: every other Tool requires a Session this daemon owns. A
   valid UUID that no daemon owns returns `unknown_session`.
 - Known Tool whose Feature has not landed: once the Session exists, every
-  remaining Session-taking Tool returns `not_implemented`.
+  remaining Session-taking Tool other than `exec` returns `not_implemented`.
 
 Examples on a negotiated connection. An unknown Tool is named back in the
 error data:
@@ -505,6 +511,62 @@ with an envelope:
 The `message` strings are illustrative. The `code` values and the `data` shapes
 are stable.
 
+## exec
+
+`exec` runs one command in the app container of a ready Session. It is a
+Session-taking Tool invoked through `tools.call`, so `session_id` is required.
+
+| Argument | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `command` | string | yes | The command to run; must be non-empty. |
+| `args` | array of strings | no | Arguments passed after `command`; defaults to `[]`. |
+| `working_dir` | string | no | Directory inside the app container; defaults to the Workspace's Setup working directory. |
+| `timeout_ms` | integer | no | Deadline in milliseconds; must be positive; defaults to 120000. |
+
+After the Session lookup, `exec` validates its arguments in the order
+`command`, `args`, `working_dir`, `timeout_ms`, and the first failure wins. A
+missing, non-string, or empty `command`; a non-array `args` or any non-string
+element; a non-string `working_dir`; or a non-integer, zero, or negative
+`timeout_ms` is a domain `invalid_arguments` error naming the argument and the
+rule. An argument name outside the four above is also `invalid_arguments`. No
+command runs.
+
+The command executes in the app container. `working_dir` is resolved inside
+that container and defaults to the Setup working directory recorded for the
+Workspace. The command is terminated when `timeout_ms` expires.
+
+A command that runs to completion returns an `ok` envelope. A nonzero exit is
+still `ok`; the exit code is carried in the data:
+
+```json
+{"jsonrpc":"2.0","id":12,"method":"tools.call","params":{"name":"exec","arguments":{"command":"sh","args":["-c","pnpm test"],"working_dir":"/workspace","timeout_ms":300000},"session_id":"7d4c3b2a-9f8e-4d6c-b5a4-132435465768"}}
+{"jsonrpc":"2.0","id":12,"result":{"status":"ok","data":{"exit_code":1,"stdout":"RUN v3.2.1\n","stderr":"1 test failed\n"}}}
+```
+
+- `exit_code` is the process exit code.
+- `stdout` and `stderr` are the last 4096 bytes of each stream, clipped on a
+  UTF-8 boundary. A clipped stream is prefixed with `[truncated N bytes]\n`,
+  where N is the number of leading bytes dropped.
+
+An argument that fails the rules above is a domain `invalid_arguments` error;
+no command runs:
+
+```json
+{"jsonrpc":"2.0","id":13,"method":"tools.call","params":{"name":"exec","arguments":{"command":"","timeout_ms":0},"session_id":"7d4c3b2a-9f8e-4d6c-b5a4-132435465768"}}
+{"jsonrpc":"2.0","id":13,"result":{"status":"error","error":{"code":"invalid_arguments","message":"invalid argument `command`: must not be empty","data":{"argument":"command","detail":"must not be empty"}}}}
+```
+
+An app container that is gone or not running, or a runtime spawn, deadline, or
+I/O failure, is a domain `exec_failed` error carrying the Session and the
+reason:
+
+```json
+{"status":"error","error":{"code":"exec_failed","message":"exec failed: app container is not running","data":{"session_id":"7d4c3b2a-9f8e-4d6c-b5a4-132435465768","detail":"app container is not running"}}}
+```
+
+An unknown or ended Session stays `unknown_session`, as for any other
+Session-taking Tool.
+
 ## Error channels
 
 ### Protocol errors
@@ -531,15 +593,17 @@ as a request, both malformed JSON and valid JSON that is not a request produce
 ### Domain errors
 
 Domain failures use the `error` envelope in `result`. They are never delivered
-on the protocol error channel. Seven stable codes are defined and emitted in
+on the protocol error channel. Nine stable codes are defined and emitted in
 this build: the four Session codes in [Session errors](#session-errors) and
-these three:
+these five:
 
 | Stable code | `data` | Meaning |
 | --- | --- | --- |
 | `not_implemented` | none | The method or Tool is known, but its Feature has not landed. Returned by the eleven unimplemented methods and by `tools.call` for a remaining Session-taking Tool once the Session exists. |
 | `unknown_tool` | `{"tool":"<name>"}` | `tools.call` named a Tool that is not in the catalog. |
 | `unknown_session` | `{"session_id":"<uuid>"}` | `tools.call` named a Session that no daemon owns. |
+| `invalid_arguments` | `{"argument":"<name>","detail":"<rule>"}` | `tools.call` passed an argument that the Tool's input rules reject; no command ran. |
+| `exec_failed` | `{"session_id":"<uuid>","detail":"<reason>"}` | `exec` could not run or complete the command: the app container is gone or not running, or the runtime spawn, deadline, or I/O failed. |
 
 The `not_implemented` envelope for a method carries no `data`, for example:
 
