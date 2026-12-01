@@ -33,7 +33,7 @@ use super::registry::Resources;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Names and paths a Session uses, computed before any runtime call.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Plan {
     /// Session these names belong to.
     pub(crate) session_id: SessionId,
@@ -98,6 +98,7 @@ impl Plan {
                 last_error: None,
                 log_tail: String::new(),
                 log_seen: 0,
+                restart_count: 0,
             })
             .collect()
     }
@@ -126,6 +127,11 @@ pub(crate) struct ServiceRun {
     pub(crate) log_tail: String,
     /// Bytes of the container's cumulative log already persisted.
     pub(crate) log_seen: usize,
+    /// Restarts supervision has performed for this Service.
+    ///
+    /// Carried into the published status and preserved across a manual
+    /// restart: a restarted Service keeps the count its supervisor observed.
+    pub(crate) restart_count: u32,
 }
 
 impl ServiceRun {
@@ -143,7 +149,7 @@ impl ServiceRun {
         } else {
             self.last_error.clone()
         };
-        self.status_with(state, 0, last_error)
+        self.status_with(state, self.restart_count, last_error)
     }
 
     /// Renders a status for a live supervision transition.
@@ -316,65 +322,7 @@ pub(crate) async fn provision(
     inspect(runtime, &mut runs[app_index]).await?;
 
     if !cached {
-        // A rerun must never begin with a completion marker on disk: if the
-        // check above only reported a miss but the marker survived (a volume
-        // vanished while removal failed, or a marker outlived a failed rerun),
-        // a later Session could trust this key against partial cache state.
-        // Clear it now and fail provisioning when it cannot be cleared.
-        plan.cache.invalidate().map_err(|error| {
-            failure(
-                "cache",
-                Some(runs[app_index].service.name.clone()),
-                RuntimeError::io("cache invalidate", error),
-            )
-        })?;
-
-        let setup = &config.setup;
-        match runtime
-            .exec(
-                &app_container,
-                &setup.command,
-                Some(&setup.working_dir),
-                &BTreeMap::new(),
-                SETUP_TIMEOUT,
-            )
-            .await
-        {
-            Ok(output) => {
-                logs::append_setup(
-                    &plan.log_dir,
-                    &runs[app_index].service.name,
-                    &output.stdout,
-                    &output.stderr,
-                );
-                // A dead container reports its own failure through readiness as
-                // a failed Service; only a setup command that exits nonzero while
-                // the container still runs is a setup failure.
-                if output.exit_code != 0 && !container_exited(runtime, &app_container).await {
-                    return Err(ProvisionFailure::Setup {
-                        exit_code: output.exit_code,
-                        stderr_tail: output.stderr,
-                    });
-                }
-                // Only a clean exit proves setup completed for this key. A
-                // marker that cannot be written is only a safe rerun later, so
-                // it never fails provisioning.
-                if output.exit_code == 0
-                    && let Err(error) = plan.cache.record_complete()
-                {
-                    tracing::warn!(%error, "could not record the setup-cache marker");
-                }
-            }
-            Err(error) => {
-                if !container_exited(runtime, &app_container).await {
-                    return Err(failure(
-                        "setup",
-                        Some(runs[app_index].service.name.clone()),
-                        error,
-                    ));
-                }
-            }
-        }
+        run_setup(runtime, config, plan, &mut runs[app_index], &plan.log_dir).await?;
     }
 
     for (index, run) in runs.iter_mut().enumerate() {
@@ -388,6 +336,71 @@ pub(crate) async fn provision(
         inspect(runtime, run).await?;
     }
 
+    Ok(())
+}
+
+/// Runs the Workspace setup command inside a started app container.
+///
+/// Shared by provisioning and `service_restart`: a restart that reruns setup
+/// must reproduce provisioning's behavior exactly, from invalidating the
+/// completion marker to recording it again after a clean exit.
+pub(crate) async fn run_setup(
+    runtime: &Runtime,
+    config: &WorkspaceConfig,
+    plan: &Plan,
+    app: &mut ServiceRun,
+    log_dir: &Path,
+) -> Result<(), ProvisionFailure> {
+    // A rerun must never begin with a completion marker on disk: if the check
+    // before this call only reported a miss but the marker survived (a volume
+    // vanished while removal failed, or a marker outlived a failed rerun), a
+    // later Session could trust this key against partial cache state. Clear it
+    // now and fail when it cannot be cleared.
+    plan.cache.invalidate().map_err(|error| {
+        failure(
+            "cache",
+            Some(app.service.name.clone()),
+            RuntimeError::io("cache invalidate", error),
+        )
+    })?;
+
+    let setup = &config.setup;
+    match runtime
+        .exec(
+            &app.container,
+            &setup.command,
+            Some(&setup.working_dir),
+            &BTreeMap::new(),
+            SETUP_TIMEOUT,
+        )
+        .await
+    {
+        Ok(output) => {
+            logs::append_setup(log_dir, &app.service.name, &output.stdout, &output.stderr);
+            // A dead container reports its own failure through readiness as a
+            // failed Service; only a setup command that exits nonzero while the
+            // container still runs is a setup failure.
+            if output.exit_code != 0 && !container_exited(runtime, &app.container).await {
+                return Err(ProvisionFailure::Setup {
+                    exit_code: output.exit_code,
+                    stderr_tail: output.stderr,
+                });
+            }
+            // Only a clean exit proves setup completed for this key. A marker
+            // that cannot be written is only a safe rerun later, so it never
+            // fails provisioning.
+            if output.exit_code == 0
+                && let Err(error) = plan.cache.record_complete()
+            {
+                tracing::warn!(%error, "could not record the setup-cache marker");
+            }
+        }
+        Err(error) => {
+            if !container_exited(runtime, &app.container).await {
+                return Err(failure("setup", Some(app.service.name.clone()), error));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -424,7 +437,7 @@ fn session_labels(plan: &Plan) -> Labels {
 ///
 /// Cache volumes outlive Sessions, so they carry the workspace and cache key
 /// but never a Session id.
-fn cache_labels(plan: &Plan) -> Labels {
+pub(crate) fn cache_labels(plan: &Plan) -> Labels {
     let mut labels = Labels::new();
     labels.insert(WORKSPACE_LABEL, plan.cache.workspace().to_owned());
     labels.insert(CACHE_KEY_LABEL, plan.cache.key().to_owned());
@@ -432,7 +445,7 @@ fn cache_labels(plan: &Plan) -> Labels {
 }
 
 /// Builds the create spec for one Service.
-fn container_spec(run: &ServiceRun, plan: &Plan) -> ContainerSpec {
+pub(crate) fn container_spec(run: &ServiceRun, plan: &Plan) -> ContainerSpec {
     let mut labels = Labels::new();
     labels.insert(SESSION_LABEL, plan.session_id.to_string());
     labels.insert(WORKSPACE_LABEL, plan.workspace.clone());
@@ -484,7 +497,11 @@ fn readiness_port(service: &ServiceConfig) -> Option<u16> {
 }
 
 /// Wraps a runtime failure with the step and Service it belongs to.
-fn failure(step: &'static str, service: Option<String>, error: RuntimeError) -> ProvisionFailure {
+pub(crate) fn failure(
+    step: &'static str,
+    service: Option<String>,
+    error: RuntimeError,
+) -> ProvisionFailure {
     ProvisionFailure::Provision {
         step,
         service,

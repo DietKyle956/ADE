@@ -34,6 +34,10 @@ pub const INVALID_ARGUMENTS: &str = "invalid_arguments";
 /// Stable tool error code for an `exec` command that could not run or finish.
 pub const EXEC_FAILED: &str = "exec_failed";
 
+/// Stable tool error code for a `service_restart` call naming a Service that
+/// does not exist.
+pub const SERVICE_NOT_FOUND: &str = "service_not_found";
+
 /// A domain failure carried by the `error` envelope.
 ///
 /// The code is a stable string rather than an enum so a client built against

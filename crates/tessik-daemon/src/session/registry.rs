@@ -14,6 +14,10 @@ use tessik_protocol::{ServiceStatus, SessionId, SessionState};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::task::JoinHandle;
 
+use crate::config::WorkspaceConfig;
+
+use super::provision::Plan;
+
 /// Session-scoped runtime resources a Session created, recorded as each one
 /// appears.
 ///
@@ -51,6 +55,12 @@ pub(crate) struct EntryState {
     pub(crate) resources: Resources,
     /// Service statuses, kept current by the background supervisors.
     pub(crate) services: Vec<ServiceStatus>,
+    /// Names and paths computed when the Session was created.
+    ///
+    /// Kept so a later `service_restart` can recreate one container with the
+    /// same name, network, and cache volumes, and can replace the setup cache
+    /// with the key the Workspace's lockfiles resolve to now.
+    pub(crate) plan: Plan,
     /// Session-wide state as last published by provisioning or supervision.
     ///
     /// F3 exposes no read method (`session.get` is F4), so this stays in the
@@ -78,35 +88,53 @@ pub(crate) struct Entry {
     pub(crate) name: Option<String>,
     /// Target of `exec` for this Session.
     exec_target: ExecTarget,
+    /// Validated Workspace configuration the Session was created from.
+    config: WorkspaceConfig,
     state: Arc<AsyncMutex<EntryState>>,
     ended: AtomicBool,
-    /// Background health supervision tasks, one per Service.
-    supervisors: Mutex<Vec<JoinHandle<()>>>,
+    /// Background health supervision tasks, keyed by Service name.
+    supervisors: Mutex<HashMap<String, JoinHandle<()>>>,
 }
 
 impl Entry {
     /// Registers a new Session in the provisioning phase.
-    pub(crate) fn new(workspace: String, name: Option<String>, exec_target: ExecTarget) -> Self {
+    pub(crate) fn new(
+        workspace: String,
+        name: Option<String>,
+        exec_target: ExecTarget,
+        config: WorkspaceConfig,
+        plan: Plan,
+    ) -> Self {
         Self {
             workspace,
             name,
             exec_target,
+            config,
             state: Arc::new(AsyncMutex::new(EntryState {
                 phase: Phase::Provisioning,
                 resources: Resources::default(),
                 services: Vec::new(),
+                plan,
                 // A Session that has not published a live state is never
                 // reported as ready; the first result replaces this value.
                 session_state: SessionState::Degraded,
             })),
             ended: AtomicBool::new(false),
-            supervisors: Mutex::new(Vec::new()),
+            supervisors: Mutex::new(HashMap::new()),
         }
     }
 
     /// Returns the container and default working directory for `exec`.
     pub(crate) fn exec_target(&self) -> &ExecTarget {
         &self.exec_target
+    }
+
+    /// Returns the validated Workspace configuration the Session runs.
+    ///
+    /// `service_restart` reads it to find the named Service and to resolve the
+    /// setup cache key the Workspace's lockfiles hash to now.
+    pub(crate) fn config(&self) -> &WorkspaceConfig {
+        &self.config
     }
 
     /// Locks this Session's lifecycle state.
@@ -132,7 +160,7 @@ impl Entry {
     ///
     /// Called once, after a Session becomes live and its Service statuses are
     /// published. The tasks stop themselves when they see [`Entry::is_ended`].
-    pub(crate) fn set_supervisors(&self, handles: Vec<JoinHandle<()>>) {
+    pub(crate) fn set_supervisors(&self, handles: Vec<(String, JoinHandle<()>)>) {
         let mut slot = self.supervisor_slot();
         // `end` may have run between create publishing its statuses and this
         // call. Holding the slot while checking closes the race: either `end`
@@ -140,7 +168,7 @@ impl Entry {
         // and abort them here.
         if self.is_ended() {
             drop(slot);
-            for handle in handles {
+            for (_, handle) in handles {
                 handle.abort();
             }
             return;
@@ -148,21 +176,52 @@ impl Entry {
         slot.extend(handles);
     }
 
+    /// Records the supervision task watching one Service.
+    ///
+    /// `service_restart` replaces a single Service's supervisor after it
+    /// restarts that Service. The same ended check as [`Entry::set_supervisors`]
+    /// closes the race with a concurrent `end`: the handle is aborted instead
+    /// of recorded when the Session already ended.
+    pub(crate) fn insert_supervisor(&self, service: &str, handle: JoinHandle<()>) {
+        let mut slot = self.supervisor_slot();
+        if self.is_ended() {
+            drop(slot);
+            handle.abort();
+            return;
+        }
+        slot.insert(service.to_owned(), handle);
+    }
+
+    /// Aborts the supervision task watching one Service, if any.
+    ///
+    /// `service_restart` calls this before touching that Service's container
+    /// so the old supervisor cannot observe or fight the restart.
+    pub(crate) fn abort_supervisor(&self, service: &str) {
+        let handle = {
+            let mut slot = self.supervisor_slot();
+            slot.remove(service)
+        };
+        if let Some(handle) = handle {
+            handle.abort();
+        }
+    }
+
     /// Aborts every supervision task, leaving the recorded statuses in place.
     ///
     /// Teardown calls this before touching any container so no supervisor can
     /// observe or fight a resource being removed.
     pub(crate) fn abort_supervisors(&self) {
-        let mut slot = self.supervisor_slot();
-        let handles = std::mem::take(&mut *slot);
-        drop(slot);
-        for handle in handles {
+        let handles = {
+            let mut slot = self.supervisor_slot();
+            std::mem::take(&mut *slot)
+        };
+        for (_, handle) in handles {
             handle.abort();
         }
     }
 
-    /// Locks the supervision-task slot, recovering from a poisoned lock.
-    fn supervisor_slot(&self) -> MutexGuard<'_, Vec<JoinHandle<()>>> {
+    /// Locks the supervision-task map, recovering from a poisoned lock.
+    fn supervisor_slot(&self) -> MutexGuard<'_, HashMap<String, JoinHandle<()>>> {
         self.supervisors
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
