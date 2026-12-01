@@ -91,7 +91,7 @@ pub struct ServiceConfig {
     pub health: Option<Health>,
 }
 
-/// One readiness signal; exactly one kind is expected to be set.
+/// Readiness signals; kinds may be combined, but at least one must be set.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Readiness {
