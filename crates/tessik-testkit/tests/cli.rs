@@ -68,7 +68,7 @@ async fn version_flags_work_without_a_daemon() {
 }
 
 #[tokio::test]
-async fn cli_version_reports_daemon_unavailable() {
+async fn cli_version_without_a_data_directory_reports_the_path_failure() {
     let dir = tempfile::tempdir().expect("temporary directory should be created");
     let socket = dir.path().join("missing.sock");
 
@@ -87,7 +87,12 @@ async fn cli_version_reports_daemon_unavailable() {
     );
     let stderr = text(&output.stderr);
     assert!(
-        stderr.contains("daemon_unavailable"),
-        "stderr should name the stable daemon_unavailable code; got: {stderr}"
+        stderr.contains("data directory"),
+        "stderr should report the missing data directory; got: {stderr}"
+    );
+    assert!(
+        !socket.exists(),
+        "no daemon should have been spawned at {}",
+        socket.display()
     );
 }

@@ -245,15 +245,42 @@ impl Client {
     /// [`ErrorCode::VersionMismatch`]; an unnegotiated connection is never
     /// returned.
     pub async fn connect(path: impl AsRef<Path>) -> Result<Self, ProtocolError> {
-        let stream = UnixStream::connect(path.as_ref()).await.map_err(|error| {
-            ProtocolError::new(
-                ErrorCode::DaemonUnavailable,
-                format!(
-                    "failed to connect to daemon at {}: {error}",
-                    path.as_ref().display()
-                ),
-            )
-        })?;
+        Self::connect_within(path, DEFAULT_TIMEOUT).await
+    }
+
+    /// Connects to `path` and completes the handshake within
+    /// `handshake_timeout`.
+    ///
+    /// This is the shared implementation behind [`Client::connect`] and the
+    /// auto-spawn readiness probe, which needs a deadline far shorter than a
+    /// request's. A failure after the socket is connected tears the connection
+    /// down before returning, so neither a task nor a socket is leaked.
+    pub(crate) async fn connect_within(
+        path: impl AsRef<Path>,
+        handshake_timeout: Duration,
+    ) -> Result<Self, ProtocolError> {
+        let connect = UnixStream::connect(path.as_ref());
+        let stream = match tokio::time::timeout(handshake_timeout, connect).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => {
+                return Err(ProtocolError::new(
+                    ErrorCode::DaemonUnavailable,
+                    format!(
+                        "failed to connect to daemon at {}: {error}",
+                        path.as_ref().display()
+                    ),
+                ));
+            }
+            Err(_) => {
+                return Err(ProtocolError::new(
+                    ErrorCode::Timeout,
+                    format!(
+                        "connecting to daemon at {} timed out after {handshake_timeout:?}",
+                        path.as_ref().display()
+                    ),
+                ));
+            }
+        };
 
         let (read_half, write_half) = stream.into_split();
         let (writer, frames) = mpsc::channel(WRITER_QUEUE_CAP);
@@ -280,16 +307,34 @@ impl Client {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(writer);
 
-        let outcome: Outcome<ContractVersion> = shared
-            .send(
-                DEFAULT_TIMEOUT,
-                Method::ContractVersion,
-                handshake_params()?,
-            )
-            .await?;
-        let version = outcome.into_data().map_err(tool_error)?;
+        let params = match handshake_params() {
+            Ok(params) => params,
+            Err(error) => {
+                shared.shutdown().await;
+                return Err(error);
+            }
+        };
+        let outcome: Outcome<ContractVersion> = match shared
+            .send(handshake_timeout, Method::ContractVersion, params)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                shared.shutdown().await;
+                return Err(error);
+            }
+        };
+        let version = match outcome.into_data().map_err(tool_error) {
+            Ok(version) => version,
+            Err(error) => {
+                shared.shutdown().await;
+                return Err(error);
+            }
+        };
         if !version.accepts_client_major(PROTOCOL_MAJOR) {
-            return Err(version_mismatch(&version));
+            let error = version_mismatch(&version);
+            shared.shutdown().await;
+            return Err(error);
         }
 
         Ok(Self {
