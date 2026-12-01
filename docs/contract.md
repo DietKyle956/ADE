@@ -2,11 +2,13 @@
 
 The Contract is the versioned RPC schema shared by the CLI, the MCP server, and
 the SDK. This reference describes what the current daemon implements: the
-transport, the result envelope, the version handshake, and the two error
-channels.
+transport, the result envelope, the version handshake, method routing, the Tool
+catalog, and the two error channels.
 
-The daemon recognizes sixteen method names. In this build every one except
-`contract.version` returns a `not_implemented` error envelope.
+The daemon recognizes sixteen method names. `contract.version`, `tools.list`,
+and `tools.call` have handlers in this build. The other thirteen known methods
+return a `not_implemented` error envelope. A method name outside the sixteen is
+an `unknown_method` protocol error.
 
 ## Transport and framing
 
@@ -74,6 +76,13 @@ the JSON-RPC `result` member as one envelope:
   `message`, and optional `data`.
 - The optional `data` member belongs to the error object, not the envelope.
 
+`Outcome::is_error()` is the single shared predicate for an error envelope: it
+is true for `status` `error` and false for `ok` and `degraded`. Every surface
+that reduces an envelope to a coarser signal derives that signal from this
+predicate rather than matching the variants itself, so those mappings cannot
+diverge. MCP's `isError` flag and a CLI exit code, when those surfaces land,
+both ask the same function.
+
 Domain failures use this envelope. Protocol failures use the JSON-RPC `error`
 member. The two channels never mix.
 
@@ -126,6 +135,159 @@ decode request (parse_error) -> method lookup (unknown_method)
   -> negotiation check (version_mismatch) -> params validation (invalid_params)
 ```
 
+## Methods
+
+Every method except `contract.version` requires a negotiated connection; on an
+unnegotiated connection it returns the `version_mismatch` protocol error.
+
+| Method | Route | Status in this build |
+| --- | --- | --- |
+| `contract.version` | handshake and version query | `ok` envelope |
+| `tools.list` | Tool catalog | `ok` envelope; needs no Session |
+| `tools.call` | Tool invocation | domain error envelope; malformed params are `invalid_params` |
+| `session.create` | session lifecycle | `not_implemented` |
+| `session.get` | session lifecycle | `not_implemented` |
+| `session.end` | session lifecycle | `not_implemented` |
+| `artifact.get` | artifacts | `not_implemented` |
+| `history.sessions` | history | `not_implemented` |
+| `history.events` | history | `not_implemented` |
+| `snapshot.list` | snapshots | `not_implemented` |
+| `snapshot.diff` | snapshots | `not_implemented` |
+| `snapshot.restore` | snapshots | `not_implemented` |
+| `policy.get` | policy | `not_implemented` |
+| `policy.allow` | policy | `not_implemented` |
+| `policy.revoke` | policy | `not_implemented` |
+| `gc` | maintenance | `not_implemented` |
+
+The thirteen `not_implemented` methods are routed but do not interpret their
+params, because their Feature has not landed. Each returns a domain error
+envelope such as:
+
+```json
+{"status":"error","error":{"code":"not_implemented","message":"method snapshot.list is not implemented in this build"}}
+```
+
+## Tool catalog
+
+The catalog is defined once, in `tessik_protocol::tools`: `TOOL_COUNT` and the
+`tools()` array are the only source. The MCP and SDK catalogs must derive from
+that array, never duplicate it. It contains exactly thirteen entries in the
+stable order below.
+
+| Tool | Description | Required arguments |
+| --- | --- | --- |
+| `session_create` | Create a new browser session and return its identifier. | none |
+| `session_end` | End a session and release its resources. | `session_id` |
+| `session_get` | Read the current state of a session. | `session_id` |
+| `navigate` | Navigate the session to a URL. | `url` |
+| `click` | Click the element identified by a stable accessibility ref from a snapshot. | `ref` |
+| `type` | Type text into the element identified by a stable accessibility ref from a snapshot. | `ref`, `text` |
+| `press` | Press a single key or key combination. | `key` |
+| `wait` | Wait until the element with a stable accessibility ref reaches the expected state. | `ref`, `state` |
+| `snapshot` | Capture a snapshot of the current page state. | none |
+| `report` | Return the accumulated Evidence Bundle and create a Checkpoint. | none |
+| `artifact_get` | Fetch an artifact by identifier. | `id` |
+| `exec` | Run a command in the session environment. | `command` |
+| `service_restart` | Restart a named session service. | `service` |
+
+An empty required list means the Tool accepts no arguments; `arguments` is
+still required by `tools.call` and is then `{}`. `session_create` and
+`snapshot` also accept an optional `name` string, and `exec` accepts an
+optional `args` array of strings. Every schema sets `"additionalProperties":
+false`.
+
+One catalog entry on the wire:
+
+```json
+{"name":"navigate","description":"Navigate the session to a URL.","input_schema":{"type":"object","properties":{"url":{"type":"string","format":"uri"}},"required":["url"],"additionalProperties":false}}
+```
+
+- `name` is the Tool name used by `tools.call`.
+- `description` is a non-empty one-line summary.
+- `input_schema` is a JSON Schema object describing the Tool input.
+
+## tools.list
+
+`tools.list` serves the catalog. Its params are `{}`; it reads no parameters
+and needs no Session, so a client can discover the Tools before creating one.
+The response is an `ok` envelope whose `data.tools` is the thirteen-entry
+array in catalog order, each entry shaped as above. Request and response on one
+negotiated connection, one line each:
+
+```json
+{"jsonrpc":"2.0","id":6,"method":"tools.list","params":{}}
+{"jsonrpc":"2.0","id":6,"result":{"status":"ok","data":{"tools":[{"name":"session_create","description":"Create a new browser session and return its identifier.","input_schema":{"type":"object","properties":{"name":{"type":"string","description":"Optional session label."}},"required":[],"additionalProperties":false}},{"name":"session_end","description":"End a session and release its resources.","input_schema":{"type":"object","properties":{"session_id":{"type":"string","format":"uuid"}},"required":["session_id"],"additionalProperties":false}},{"name":"session_get","description":"Read the current state of a session.","input_schema":{"type":"object","properties":{"session_id":{"type":"string","format":"uuid"}},"required":["session_id"],"additionalProperties":false}},{"name":"navigate","description":"Navigate the session to a URL.","input_schema":{"type":"object","properties":{"url":{"type":"string","format":"uri"}},"required":["url"],"additionalProperties":false}},{"name":"click","description":"Click the element identified by a stable accessibility ref from a snapshot.","input_schema":{"type":"object","properties":{"ref":{"type":"string","description":"Stable accessibility ref from a snapshot."}},"required":["ref"],"additionalProperties":false}},{"name":"type","description":"Type text into the element identified by a stable accessibility ref from a snapshot.","input_schema":{"type":"object","properties":{"ref":{"type":"string","description":"Stable accessibility ref from a snapshot."},"text":{"type":"string","description":"Text to type."}},"required":["ref","text"],"additionalProperties":false}},{"name":"press","description":"Press a single key or key combination.","input_schema":{"type":"object","properties":{"key":{"type":"string","description":"Key name, e.g. Enter."}},"required":["key"],"additionalProperties":false}},{"name":"wait","description":"Wait until the element with a stable accessibility ref reaches the expected state.","input_schema":{"type":"object","properties":{"ref":{"type":"string","description":"Stable accessibility ref from a snapshot."},"state":{"type":"string","description":"Expected state, e.g. visible."}},"required":["ref","state"],"additionalProperties":false}},{"name":"snapshot","description":"Capture a snapshot of the current page state.","input_schema":{"type":"object","properties":{"name":{"type":"string","description":"Optional snapshot label."}},"required":[],"additionalProperties":false}},{"name":"report","description":"Return the accumulated Evidence Bundle and create a Checkpoint.","input_schema":{"type":"object","properties":{},"required":[],"additionalProperties":false}},{"name":"artifact_get","description":"Fetch an artifact by identifier.","input_schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}},{"name":"exec","description":"Run a command in the session environment.","input_schema":{"type":"object","properties":{"command":{"type":"string"},"args":{"type":"array","items":{"type":"string"}}},"required":["command"],"additionalProperties":false}},{"name":"service_restart","description":"Restart a named session service.","input_schema":{"type":"object","properties":{"service":{"type":"string"}},"required":["service"],"additionalProperties":false}}]}}}
+```
+
+## tools.call
+
+`tools.call` invokes one catalog Tool on behalf of the client.
+
+| Param | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `name` | string | yes | A Tool name from the catalog. |
+| `arguments` | object | yes | The Tool input; `{}` when the Tool takes no arguments. |
+| `session_id` | string (UUID) | no at the envelope level | The Session to act on. Required or forbidden per the rules below. |
+
+Validation runs in this order, and the first failure wins:
+
+```text
+params shape (invalid_params protocol error)
+  -> unknown Tool (unknown_tool domain error, before any Session lookup)
+  -> Session-id rule (invalid_params protocol error)
+  -> unknown Session (unknown_session domain error)
+  -> known Tool whose Feature has not landed (not_implemented domain error)
+```
+
+- Params shape: `name` is a string, `arguments` is a JSON object, and
+  `session_id`, when present, is a UUID string. A missing `name` or
+  `arguments`, a non-object `arguments`, or a non-UUID `session_id` fails with
+  the `invalid_params` protocol error.
+- Unknown Tool: a `name` that is not in the catalog returns `unknown_tool`
+  before any Session is looked up, so an unknown Tool wins over an unknown
+  Session.
+- Session-id rule: `session_create` must omit `session_id`; every other Tool
+  must include one. A missing or unexpected `session_id` fails with
+  `invalid_params`.
+- Unknown Session: every Session id is unknown in this build. A valid UUID for
+  any Tool other than `session_create` returns `unknown_session`.
+- Known Tool whose Feature has not landed: only `session_create` reaches this
+  step in this build, because every other Tool is rejected earlier at the
+  unknown-Session step. It returns `not_implemented`.
+
+Examples on a negotiated connection. An unknown Tool is named back in the
+error data:
+
+```json
+{"jsonrpc":"2.0","id":7,"method":"tools.call","params":{"name":"not_a_tool","arguments":{}}}
+{"jsonrpc":"2.0","id":7,"result":{"status":"error","error":{"code":"unknown_tool","message":"unknown tool: not_a_tool","data":{"tool":"not_a_tool"}}}}
+```
+
+A known Tool with a Session id that no daemon owns:
+
+```json
+{"jsonrpc":"2.0","id":8,"method":"tools.call","params":{"name":"navigate","arguments":{"url":"https://example.test"},"session_id":"2f5b7d9e-1c3a-4c5e-8f00-123456789abc"}}
+{"jsonrpc":"2.0","id":8,"result":{"status":"error","error":{"code":"unknown_session","message":"unknown session: 2f5b7d9e-1c3a-4c5e-8f00-123456789abc","data":{"session_id":"2f5b7d9e-1c3a-4c5e-8f00-123456789abc"}}}}
+```
+
+`session_create` takes no Session and is not implemented yet:
+
+```json
+{"jsonrpc":"2.0","id":9,"method":"tools.call","params":{"name":"session_create","arguments":{}}}
+{"jsonrpc":"2.0","id":9,"result":{"status":"error","error":{"code":"not_implemented","message":"tool session_create is not implemented in this build"}}}
+```
+
+A Session-taking Tool without `session_id` fails on the protocol channel, not
+with an envelope:
+
+```json
+{"jsonrpc":"2.0","id":10,"method":"tools.call","params":{"name":"navigate","arguments":{"url":"https://example.test"}}}
+{"jsonrpc":"2.0","id":10,"error":{"code":-32602,"message":"tool navigate requires a session_id","data":{"code":"invalid_params"}}}
+```
+
+The `message` strings are illustrative. The `code` values and the `data` shapes
+are stable.
+
 ## Error channels
 
 ### Protocol errors
@@ -151,14 +313,17 @@ as a request, both malformed JSON and valid JSON that is not a request produce
 
 ### Domain errors
 
-Domain failures use the `error` envelope. The only stable code defined and
-emitted in this build is:
+Domain failures use the `error` envelope in `result`. They are never delivered
+on the protocol error channel. Three stable codes are defined and emitted in
+this build:
 
-| Stable code | Meaning |
-| --- | --- |
-| `not_implemented` | The method is known but its feature has not landed. |
+| Stable code | `data` | Meaning |
+| --- | --- | --- |
+| `not_implemented` | none | The method or Tool is known, but its Feature has not landed. Returned by the thirteen unimplemented methods and by `tools.call` for a known Tool with no Session (`session_create` in this build). |
+| `unknown_tool` | `{"tool":"<name>"}` | `tools.call` named a Tool that is not in the catalog. |
+| `unknown_session` | `{"session_id":"<uuid>"}` | `tools.call` named a Session that does not exist; every Session id is unknown in this build. |
 
-In this build every known method except `contract.version` returns:
+The `not_implemented` envelope for a method carries no `data`, for example:
 
 ```json
 {"status":"error","error":{"code":"not_implemented","message":"method session.create is not implemented in this build"}}
@@ -198,10 +363,10 @@ Two requests pipelined on one negotiated connection, with the responses
 arriving out of order:
 
 ```json
-{"jsonrpc":"2.0","id":4,"method":"session.get","params":{}}
-{"jsonrpc":"2.0","id":5,"method":"tools.list","params":{}}
-{"jsonrpc":"2.0","id":5,"result":{"status":"error","error":{"code":"not_implemented","message":"method tools.list is not implemented in this build"}}}
-{"jsonrpc":"2.0","id":4,"result":{"status":"error","error":{"code":"not_implemented","message":"method session.get is not implemented in this build"}}}
+{"jsonrpc":"2.0","id":4,"method":"snapshot.list","params":{}}
+{"jsonrpc":"2.0","id":5,"method":"history.sessions","params":{}}
+{"jsonrpc":"2.0","id":5,"result":{"status":"error","error":{"code":"not_implemented","message":"method history.sessions is not implemented in this build"}}}
+{"jsonrpc":"2.0","id":4,"result":{"status":"error","error":{"code":"not_implemented","message":"method snapshot.list is not implemented in this build"}}}
 ```
 
 The client sends ids 4 and 5 before reading either response; the daemon may

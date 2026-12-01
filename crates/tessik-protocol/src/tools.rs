@@ -2,10 +2,11 @@
 
 use std::sync::LazyLock;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// One tool the daemon can execute on behalf of a client.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ToolDefinition {
     pub name: &'static str,
     pub description: &'static str,
@@ -15,6 +16,66 @@ pub struct ToolDefinition {
 
 /// Number of entries returned by [`tools`].
 pub const TOOL_COUNT: usize = 13;
+
+/// Stable name of the Tool that opens a Session.
+pub const SESSION_CREATE_TOOL: &str = "session_create";
+
+impl ToolDefinition {
+    /// Whether this Tool needs an existing Session to run.
+    ///
+    /// Every Tool except [`SESSION_CREATE_TOOL`] operates on a Session that the
+    /// client already opened, so it requires a `session_id` in its params.
+    pub fn requires_session(&self) -> bool {
+        self.name != SESSION_CREATE_TOOL
+    }
+}
+
+/// The catalog entry with this stable name, if one exists.
+pub fn find(name: &str) -> Option<&'static ToolDefinition> {
+    TOOLS.iter().find(|tool| tool.name == name)
+}
+
+/// The envelope shared by every Tool call.
+///
+/// `name` selects the catalog entry, `arguments` carries the tool-specific
+/// input object, and `session_id` is present whenever the Tool needs an
+/// existing Session. Unknown fields are tolerated so additive params stay
+/// minor-version compatible.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCallParams {
+    /// Stable Tool name, e.g. `navigate`.
+    pub name: String,
+    /// Tool-specific input object.
+    pub arguments: Value,
+    /// Session the call targets; absent only for `session_create`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<crate::session::SessionId>,
+}
+
+impl ToolCallParams {
+    /// Decodes and validates the envelope shared by every Tool call.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message naming `name`, `arguments`, and an optional UUID
+    /// `session_id` when decoding fails, or when `arguments` is not a JSON
+    /// object.
+    pub fn from_value(params: Value) -> Result<Self, String> {
+        let decoded: Self = serde_json::from_value(params).map_err(|error| {
+            format!(
+                "tool call params must be an object with a string `name`, an object `arguments`, \
+                 and an optional UUID `session_id`: {error}"
+            )
+        })?;
+        if !decoded.arguments.is_object() {
+            return Err(format!(
+                "tool call `{}` has non-object `arguments`; expected a JSON object",
+                decoded.name
+            ));
+        }
+        Ok(decoded)
+    }
+}
 
 fn schema(properties: Value, required: &[&str]) -> Value {
     json!({

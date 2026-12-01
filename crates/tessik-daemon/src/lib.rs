@@ -13,11 +13,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use clap::Parser;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tessik_protocol::{
     ContractVersion, ContractVersionParams, ErrorCode, FrameError, Method, NOT_IMPLEMENTED,
-    Outcome, PathInputs, Request, Response, ToolError, init_logging, read_frame, resolve,
-    write_frame,
+    Outcome, PathInputs, Request, Response, ToolCallParams, ToolError, UNKNOWN_SESSION,
+    UNKNOWN_TOOL, find_tool, init_logging, read_frame, resolve, tools, write_frame,
 };
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedWriteHalf;
@@ -408,6 +408,8 @@ fn dispatch(request: &Request, negotiated: bool) -> Response {
 
     match method {
         Method::ContractVersion => handshake_response(request),
+        Method::ToolsList => tools_list(request.id),
+        Method::ToolsCall => tools_call(request),
         other => not_implemented(request.id, other),
     }
 }
@@ -462,22 +464,117 @@ fn handshake_response(request: &Request) -> Response {
 
 /// Returns the result envelope for a known method whose Feature has not landed.
 fn not_implemented(id: u64, method: Method) -> Response {
-    let error = ToolError::new(
+    let outcome = Outcome::<Value>::error(ToolError::new(
         NOT_IMPLEMENTED,
         format!(
             "method {} is not implemented in this build",
             method.as_str()
         ),
-    );
-    match serde_json::to_value(Outcome::<Value>::error(error)) {
+    ));
+    tool_envelope(id, method, outcome)
+}
+
+/// Returns the catalog as the `tools.list` result envelope.
+///
+/// The catalog is static and needs no Session, so this never consults
+/// connection state and never fails on the protocol channel.
+fn tools_list(id: u64) -> Response {
+    tool_envelope(
+        id,
+        Method::ToolsList,
+        Outcome::ok(json!({ "tools": tools() })),
+    )
+}
+
+/// Validates a `tools.call` request and routes it to its Tool.
+///
+/// The order is part of the contract: params, then the Tool lookup, then the
+/// session rule, and only then the session lookup. An unknown Tool therefore
+/// reports `unknown_tool` even when its Session is also unknown.
+fn tools_call(request: &Request) -> Response {
+    let params = match ToolCallParams::from_value(request.params.clone()) {
+        Ok(params) => params,
+        Err(error) => return Response::error(Some(request.id), ErrorCode::InvalidParams, error),
+    };
+
+    let Some(tool) = find_tool(&params.name) else {
+        return domain_error(
+            request.id,
+            Method::ToolsCall,
+            ToolError::with_data(
+                UNKNOWN_TOOL,
+                format!("unknown tool: {}", params.name),
+                json!({ "tool": params.name }),
+            ),
+        );
+    };
+
+    if tool.requires_session() {
+        let Some(session_id) = params.session_id else {
+            return Response::error(
+                Some(request.id),
+                ErrorCode::InvalidParams,
+                format!("tool {} requires a session_id", tool.name),
+            );
+        };
+        // No session store exists yet, so every well-formed id is unknown.
+        return domain_error(
+            request.id,
+            Method::ToolsCall,
+            ToolError::with_data(
+                UNKNOWN_SESSION,
+                format!("unknown session: {session_id}"),
+                json!({ "session_id": session_id.to_string() }),
+            ),
+        );
+    }
+
+    // The remaining Tools (`session_create`) create their own Session, so a
+    // caller-supplied one cannot be honoured.
+    if params.session_id.is_some() {
+        return Response::error(
+            Some(request.id),
+            ErrorCode::InvalidParams,
+            format!("tool {} does not accept a session_id", tool.name),
+        );
+    }
+
+    tool_not_implemented(request.id, tool.name)
+}
+
+/// Serializes a domain envelope as the JSON-RPC result of a method.
+///
+/// Methods answer with an envelope rather than a protocol error, so this is the
+/// single construction site for the method and Tool domain envelopes produced
+/// through this helper; the handshake builds its own success and protocol error
+/// envelopes.
+fn tool_envelope(id: u64, method: Method, outcome: Outcome<Value>) -> Response {
+    match serde_json::to_value(outcome) {
         Ok(result) => Response::success(id, result),
         Err(error) => Response::error(
             Some(id),
             ErrorCode::Internal,
             format!(
-                "failed to serialize the not-implemented outcome for {}: {error}",
+                "failed to serialize the {} outcome: {error}",
                 method.as_str()
             ),
         ),
     }
+}
+
+/// Builds the `error` envelope for one domain failure.
+fn domain_error(id: u64, method: Method, error: ToolError) -> Response {
+    tool_envelope(id, method, Outcome::error(error))
+}
+
+/// Reports a Tool that exists but whose Feature has not landed.
+fn tool_not_implemented(id: u64, tool: &str) -> Response {
+    domain_error(
+        id,
+        Method::ToolsCall,
+        ToolError::new(
+            NOT_IMPLEMENTED,
+            format!("tool {tool} is not implemented in this build"),
+        ),
+    )
 }

@@ -10,6 +10,12 @@ use serde_json::Value;
 /// Stable tool error code for a known method whose Feature has not landed.
 pub const NOT_IMPLEMENTED: &str = "not_implemented";
 
+/// Stable tool error code for a call naming a Tool that is not in the catalog.
+pub const UNKNOWN_TOOL: &str = "unknown_tool";
+
+/// Stable tool error code for a call naming a Session that does not exist.
+pub const UNKNOWN_SESSION: &str = "unknown_session";
+
 /// A domain failure carried by the `error` envelope.
 ///
 /// The code is a stable string rather than an enum so a client built against
