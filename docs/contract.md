@@ -445,27 +445,49 @@ close(self)
 - The default socket is `$XDG_RUNTIME_DIR/tessik/tessikd.sock`.
 - The default data directory is `$XDG_DATA_HOME/tessik`, falling back to
   `$HOME/.local/share/tessik`.
-- The runtime directory is created with mode `0700`; the socket is mode `0600`.
-- `SIGTERM` and `SIGINT` stop the accept loop, drain in-flight connections for
-  a short window, and remove the socket file.
+- The runtime directory is created with mode `0700`; the socket, the instance
+  lock, and the pid file are mode `0600`, including when their paths are given
+  explicitly.
+- One daemon owns a runtime location. Before binding, the daemon takes a
+  non-blocking exclusive advisory lock on `tessikd.lock` in the runtime
+  directory and holds it for the process lifetime.
+- When the lock is already held, the new daemon prints a diagnostic naming the
+  socket and runtime directory, leaves the live daemon untouched, and exits
+  with status `75` (`EX_TEMPFAIL`).
+- With the lock held, the daemon writes `tessikd.pid` atomically (temp file
+  plus rename) at mode `0600`, containing its own pid. The file is removed on
+  clean shutdown and replaced on the next start, including after a crash.
+- With the lock held, an existing path at the socket location is inspected
+  before bind: a Unix socket with no listening process is stale and is
+  unlinked; a Unix socket with a live listener is an error; a path that is not
+  a Unix socket is an error. In both error cases the path is never deleted.
+- `SIGTERM` and `SIGINT` stop the accept loop and drain in-flight connections
+  for a short window, then remove the socket, remove the pid file, and release
+  the instance lock, so an immediate restart on the same paths succeeds.
+- The runtime directory (normally the socket's parent) is the identity of a
+  daemon: daemons whose runtime directories differ contend for no lock, pid
+  file, or socket, and do not interfere. An explicit `--socket` path puts the
+  runtime directory at that path's parent, so two daemons started with explicit
+  sockets that share a parent share the runtime directory and therefore
+  contend for the instance lock and pid file by design. `--data-dir` never
+  affects contention.
 
 ### Runtime directory contents
 
-The runtime directory is the identity of a daemon: every process that targets
-the same socket competes for the same lock, pid, and spawn-lock files. The
-names are constants in `tessik_protocol::paths`, shared by the daemon, the
-client auto-spawn, and the testkit.
+The runtime directory holds every file a daemon needs to be found and to stay
+single: the socket, the instance lock, and the pid file. The names are
+constants in `tessik_protocol::paths`, shared by the daemon, the client
+auto-spawn, and the testkit.
 
 | File | Purpose | Mode |
 | --- | --- | --- |
 | `tessikd.sock` | listening Unix socket | `0600` |
 | `tessikd.lock` | instance lock, held for the daemon's lifetime | `0600` |
-| `tessikd.pid` | daemon pid, written after the lock is held | `0600` |
+| `tessikd.pid` | daemon pid, written atomically after the lock is held | `0600` |
 | `tessikd.spawn.lock` | cross-process client auto-spawn lock | `0600` |
 
 The auto-spawn daemon log lives in the data directory as `daemon.log`, mode
 `0600`, so a spawned daemon never inherits the client's stdio.
 
-This build creates the socket only. The instance lock and pid file arrive with
-the single-instance lifecycle, and the spawn lock with client auto-spawn; the
-names are fixed here so those features and their tests agree.
+The spawn lock is reserved for client auto-spawn and is not used by this
+build.
