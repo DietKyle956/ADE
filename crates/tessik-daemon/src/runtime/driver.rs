@@ -2,8 +2,10 @@
 //!
 //! Operations build argv vectors and delegate every process interaction to the
 //! private `command` seam; nothing here ever runs a shell. Each create stamps
-//! the managed label on the resource. Detection and lifecycle semantics are
-//! documented on the parent module.
+//! the managed label on the resource. Mounts render as one
+//! `-v <source>:<target>` argument rather than the CSV-parsed `--mount` form,
+//! so a workspace path containing a comma stays intact. Detection and
+//! lifecycle semantics are documented on the parent module.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -199,15 +201,12 @@ impl Runtime {
             args.push(format!("127.0.0.1::{port}"));
         }
         for mount in &spec.mounts {
-            args.push("--mount".to_owned());
-            args.push(match mount {
-                Mount::Bind { source, target } => {
-                    format!("type=bind,source={},target={target}", source.display())
-                }
-                Mount::Volume { name, target } => {
-                    format!("type=volume,source={name},target={target}")
-                }
-            });
+            let spec = match mount {
+                Mount::Bind { source, target } => format!("{}:{target}", source.display()),
+                Mount::Volume { name, target } => format!("{name}:{target}"),
+            };
+            args.push("-v".to_owned());
+            args.push(spec);
         }
         for (key, value) in &spec.env {
             args.push("-e".to_owned());
@@ -254,11 +253,18 @@ impl Runtime {
         parse_container_state(&output.stdout)
     }
 
-    /// Returns a container's logs exactly as the runtime printed them.
+    /// Returns a container's stdout followed by its stderr.
+    ///
+    /// The runtime writes those streams to separate client pipes, so this
+    /// concatenation keeps each stream intact but not their relative
+    /// interleaving. Both streams are included because container error logs
+    /// arrive on stderr.
     pub async fn logs(&self, name: &str) -> Result<String, RuntimeError> {
         let args = vec!["logs".to_owned(), name.to_owned()];
         let output = self.checked("logs", &args).await?;
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        let mut logs = String::from_utf8_lossy(&output.stdout).into_owned();
+        logs.push_str(&String::from_utf8_lossy(&output.stderr));
+        Ok(logs)
     }
 
     /// Removes a container, tolerating one that is already gone.

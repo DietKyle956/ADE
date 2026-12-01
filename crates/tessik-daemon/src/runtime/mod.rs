@@ -18,6 +18,13 @@
 //!   Docker second; a rootful or broken Podman falls through to Docker.
 //!   `DetectionConfig::search_path` restricts resolution to one directory
 //!   instead of scanning `PATH`.
+//! - **Mounts use `-v`.** A bind or volume mount renders as one
+//!   `-v <source>:<target>` argument. `--mount` parses its value as CSV, so a
+//!   workspace path containing a comma would corrupt the spec or inject a
+//!   flag; `-v` keeps commas and spaces intact. Residual limitation: a bind
+//!   source containing `:` cannot be represented by `-v`; real engines reject
+//!   it loudly rather than mis-mounting, and Provisioning (ADE-19) owns
+//!   workspace-path validation.
 //! - **Errors are classified, not translated.** [`RuntimeError`] names the
 //!   failed operation and keeps the stderr tail. A nonzero runtime exit is a
 //!   driver failure for every operation except `exec`, where the target's

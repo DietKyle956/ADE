@@ -257,10 +257,10 @@ async fn create_container_emits_the_exact_argv_vector() {
             "127.0.0.1::3000",
             "-p",
             "127.0.0.1::8080",
-            "--mount",
-            "type=bind,source=/tmp/workspace,target=/workspace",
-            "--mount",
-            "type=volume,source=cache,target=/cache",
+            "-v",
+            "/tmp/workspace:/workspace",
+            "-v",
+            "cache:/cache",
             "-e",
             "DATABASE_URL=postgres://db:5432/app",
             "-e",
@@ -837,4 +837,123 @@ async fn missing_container_mutations_are_errors() {
             .expect("command errors keep stderr")
             .contains("no such")
     );
+}
+
+#[tokio::test]
+async fn pull_emits_the_exact_argv() {
+    let fake = FakeRuntime::new().expect("fake runtime should initialize");
+    let runtime = override_runtime(&fake).await;
+
+    runtime.pull("alpine:3").await.expect("pull should succeed");
+
+    assert_eq!(trace(&fake), vec![argv(&["pull", "alpine:3"])]);
+}
+
+#[tokio::test]
+async fn bind_mount_with_comma_and_space_stays_one_argv_element() {
+    let fake = FakeRuntime::new().expect("fake runtime should initialize");
+    let runtime = override_runtime(&fake).await;
+    let workspace = tempfile::TempDir::new().expect("temporary workspace should be created");
+    let source = workspace.path().join("my, project");
+    fs::create_dir_all(&source).expect("bind source should be created");
+    let source_text = source.display().to_string();
+    let spec = ContainerSpec {
+        name: "web".to_owned(),
+        image: "alpine:3".to_owned(),
+        command: Vec::new(),
+        env: BTreeMap::new(),
+        labels: Labels::new(),
+        network: None,
+        ports: Vec::new(),
+        mounts: vec![Mount::Bind {
+            source,
+            target: "/workspace".to_owned(),
+        }],
+        workdir: None,
+    };
+
+    runtime
+        .create_container(&spec)
+        .await
+        .expect("create should succeed");
+
+    let mount = format!("{source_text}:/workspace");
+    let invocations = trace(&fake);
+    assert_eq!(invocations.len(), 1, "create should be the only invocation");
+    let emitted = invocations[0].as_slice();
+    assert_eq!(
+        emitted,
+        argv(&[
+            "create",
+            "--name",
+            "web",
+            "--label",
+            "dev.tessik.managed=true",
+            "-v",
+            mount.as_str(),
+            "alpine:3",
+        ])
+        .as_slice(),
+        "the whole mount spec must be one argv element"
+    );
+    assert_eq!(
+        emitted.iter().filter(|arg| arg.as_str() == "-v").count(),
+        1,
+        "one mount should emit one -v flag"
+    );
+
+    let state_path = fake.state_dir().join("containers").join("web.json");
+    let document: serde_json::Value =
+        serde_json::from_slice(&fs::read(&state_path).expect("container state should exist"))
+            .expect("container state should be JSON");
+    let stored = document["mounts"]
+        .as_array()
+        .expect("mounts should be an array")
+        .iter()
+        .find(|mount| mount["target"] == "/workspace")
+        .expect("the bind mount should be recorded");
+    assert_eq!(stored["kind"], "bind");
+    assert_eq!(
+        stored["source"].as_str(),
+        Some(source_text.as_str()),
+        "the comma and space in the bind source must survive"
+    );
+
+    runtime
+        .remove_container("web")
+        .await
+        .expect("cleanup remove should succeed");
+}
+
+#[tokio::test]
+async fn logs_include_both_stdout_and_stderr() {
+    let fake = FakeRuntime::new().expect("fake runtime should initialize");
+    let runtime = override_runtime(&fake).await;
+    fake.scenario(json!({
+        "log_lines": {"web": ["listening on 3000"]},
+        "log_stderr_lines": {"web": ["error: crashed"]}
+    }))
+    .expect("scenario should be written");
+    runtime
+        .create_container(&simple_spec("web", Vec::new()))
+        .await
+        .expect("create should succeed");
+
+    let logs = runtime.logs("web").await.expect("logs should succeed");
+
+    let stdout_at = logs
+        .find("listening on 3000")
+        .expect("stdout log line should be present");
+    let stderr_at = logs
+        .find("error: crashed")
+        .expect("stderr log line should be present");
+    assert!(
+        stdout_at < stderr_at,
+        "stdout should be returned before stderr: {logs:?}"
+    );
+
+    runtime
+        .remove_container("web")
+        .await
+        .expect("cleanup remove should succeed");
 }
