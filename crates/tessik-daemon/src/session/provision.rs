@@ -18,15 +18,14 @@ use tessik_protocol::ServiceRole as WireRole;
 use tessik_protocol::{PROVISION_FAILED, SETUP_FAILED, ServiceState, ServiceStatus, SessionId};
 
 use crate::config::{
-    APP_IMAGE, ConfigError, ServiceConfig, ServiceRole as ConfigRole, WORKSPACE_MOUNT,
-    WorkspaceConfig,
+    ConfigError, ServiceConfig, ServiceRole as ConfigRole, WORKSPACE_MOUNT, WorkspaceConfig,
 };
 use crate::runtime::{
     ContainerSpec, ContainerStatus, Labels, Mount, ROLE_LABEL, Runtime, RuntimeError,
     SERVICE_LABEL, SESSION_LABEL, WORKSPACE_LABEL,
 };
 
-use super::cache::{CACHE_KEY_LABEL, SetupCache};
+use super::cache::{CACHE_KEY_LABEL, SetupCache, service_image};
 use super::logs;
 use super::registry::Resources;
 
@@ -38,7 +37,10 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(600);
 pub(crate) struct Plan {
     /// Session these names belong to.
     pub(crate) session_id: SessionId,
-    /// Absolute Workspace path, as given and as mounted.
+    /// Canonical Workspace path, used for every label and the bind mount.
+    ///
+    /// `SessionData.workspace` still echoes the caller-supplied spelling; this
+    /// value is the single spelling resources are labelled and mounted with.
     pub(crate) workspace: String,
     /// Private runtime network name.
     pub(crate) network: String,
@@ -62,9 +64,10 @@ impl Plan {
     ) -> Result<Self, ConfigError> {
         let id = session_id.to_string();
         let cache = SetupCache::new(workspace, config, data_dir)?;
+        let workspace = cache.workspace().to_owned();
         Ok(Self {
             session_id,
-            workspace: workspace.to_owned(),
+            workspace,
             network: format!("tessik-{id}"),
             cache,
             log_dir: data_dir.join("sessions").join(&id).join("logs"),
@@ -251,7 +254,7 @@ pub(crate) async fn provision(
     // otherwise recreate a volume that disappeared and hide the staleness.
     let cached = plan
         .cache
-        .is_complete(runtime)
+        .completion_intact(runtime)
         .await
         .map_err(|error| failure("cache", Some(runs[app_index].service.name.clone()), error))?;
 
@@ -265,7 +268,7 @@ pub(crate) async fn provision(
 
     let mut images: Vec<String> = Vec::new();
     for run in runs.iter() {
-        let image = image_for(run);
+        let image = service_image(&run.service);
         if !images.contains(&image) {
             images.push(image);
         }
@@ -294,6 +297,21 @@ pub(crate) async fn provision(
     inspect(runtime, &mut runs[app_index]).await?;
 
     if !cached {
+        // A rerun must never begin with a completion marker on disk: if the
+        // check above only reported a miss but the marker survived (a volume
+        // vanished while removal failed, or a marker outlived a failed rerun),
+        // a later Session could trust this key against partial cache state.
+        // Clear it now and fail provisioning when it cannot be cleared.
+        plan.cache
+            .invalidate()
+            .map_err(|error| {
+                failure(
+                    "cache",
+                    Some(runs[app_index].service.name.clone()),
+                    RuntimeError::io("cache invalidate", error),
+                )
+            })?;
+
         let setup = &config.setup;
         match runtime
             .exec(
@@ -420,7 +438,7 @@ fn container_spec(run: &ServiceRun, plan: &Plan) -> ContainerSpec {
 
     ContainerSpec {
         name: run.container.clone(),
-        image: image_for(run),
+        image: service_image(&run.service),
         command: run.service.command.clone(),
         env: run.service.env.clone(),
         labels,
@@ -429,14 +447,6 @@ fn container_spec(run: &ServiceRun, plan: &Plan) -> ContainerSpec {
         mounts,
         workdir: None,
     }
-}
-
-/// Returns the Service image, defaulting the app to [`APP_IMAGE`].
-fn image_for(run: &ServiceRun) -> String {
-    run.service
-        .image
-        .clone()
-        .unwrap_or_else(|| APP_IMAGE.to_owned())
 }
 
 /// Returns the wire role label value.

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use crate::config::{APP_IMAGE, ConfigError, ServiceRole, WorkspaceConfig};
+use crate::config::{APP_IMAGE, ConfigError, ServiceConfig, ServiceRole, WorkspaceConfig};
 use crate::runtime::{Runtime, RuntimeError};
 
 /// Container label carrying the setup cache key.
@@ -22,6 +22,9 @@ pub const CACHE_KEY_LABEL: &str = "dev.tessik.cache-key";
 const KEY_VERSION: &[u8] = b"tessik.setup-cache.v1";
 
 /// Stand-in for the bytes of a declared lockfile the workspace does not have.
+///
+/// A real lockfile could only collide with this sentinel by containing these
+/// exact NUL-delimited bytes, which no lockfile format produces in practice.
 const MISSING_LOCKFILE: &[u8] = b"\0tessik:lockfile-missing\0";
 
 /// One cache volume and the container path it backs.
@@ -146,21 +149,20 @@ impl SetupCache {
     /// `volume rm`, a pruned host), and trusting a marker whose result is gone
     /// would make the app run against an empty cache. When a volume is
     /// missing the marker is removed, so a failed rerun can never leave a
-    /// marker a later Session trusts; a failure to remove it is logged and
-    /// treated as a miss.
-    pub(crate) async fn is_complete(&self, runtime: &Runtime) -> Result<bool, RuntimeError> {
+    /// marker a later Session trusts; a failure to remove it fails the call,
+    /// because a marker left behind could otherwise be trusted against a
+    /// cache volume that no longer holds the setup result.
+    pub(crate) async fn completion_intact(
+        &self,
+        runtime: &Runtime,
+    ) -> Result<bool, RuntimeError> {
         if !self.has_marker() {
             return Ok(false);
         }
         for volume in &self.volumes {
             if !runtime.volume_exists(&volume.name).await? {
-                if let Err(error) = self.invalidate() {
-                    tracing::warn!(
-                        volume = %volume.name,
-                        %error,
-                        "could not remove setup-cache marker for a missing volume"
-                    );
-                }
+                self.invalidate()
+                    .map_err(|error| RuntimeError::io("cache invalidate", error))?;
                 return Ok(false);
             }
         }
@@ -187,18 +189,17 @@ fn slug(cache_dir: &str) -> String {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("cache");
-    let mut slug: String = component
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || character == '_' {
-                character.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    while slug.contains("--") {
-        slug = slug.replace("--", "-");
+    let mut slug = String::with_capacity(component.len());
+    for character in component.chars() {
+        let mapped = if character.is_ascii_alphanumeric() || character == '_' {
+            character.to_ascii_lowercase()
+        } else {
+            '-'
+        };
+        if mapped == '-' && slug.ends_with('-') {
+            continue;
+        }
+        slug.push(mapped);
     }
     let slug = slug.trim_matches('-');
     if slug.is_empty() {
@@ -208,14 +209,22 @@ fn slug(cache_dir: &str) -> String {
     }
 }
 
-/// Returns the image the app Service runs, defaulting to [`APP_IMAGE`].
-fn app_image(config: &WorkspaceConfig) -> &str {
+/// Returns the image a Service runs, defaulting to [`APP_IMAGE`].
+pub(crate) fn service_image(service: &ServiceConfig) -> String {
+    service
+        .image
+        .clone()
+        .unwrap_or_else(|| APP_IMAGE.to_owned())
+}
+
+/// Returns the image the app Service runs.
+fn app_image(config: &WorkspaceConfig) -> String {
     config
         .services
         .iter()
         .find(|service| service.role == ServiceRole::App)
-        .and_then(|service| service.image.as_deref())
-        .unwrap_or(APP_IMAGE)
+        .map(service_image)
+        .unwrap_or_else(|| APP_IMAGE.to_owned())
 }
 
 /// Feeds one length-prefixed segment to the key hash.

@@ -18,10 +18,9 @@ mod readiness;
 mod registry;
 mod teardown;
 
-pub use cache::CACHE_KEY_LABEL;
-
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::json;
@@ -57,6 +56,28 @@ struct Inner {
     data_dir: PathBuf,
     readiness_timeout: Duration,
     registry: Registry,
+    /// Per-setup-cache-key provisioning locks.
+    ///
+    /// Sessions whose plans resolve to the same [`cache::SetupCache`] key
+    /// share cache volumes, so their provisioning is serialized: setup never
+    /// mutates a shared cache volume concurrently. One entry per distinct key,
+    /// kept for the process lifetime.
+    cache_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl Inner {
+    /// Returns the provisioning lock for one setup-cache key.
+    ///
+    /// The returned [`Arc`] is shared, so callers that hold it across an
+    /// `.await` do not touch the synchronous map lock.
+    fn cache_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.cache_locks.lock().expect("cache lock map poisoned");
+        Arc::clone(
+            locks
+                .entry(key.to_owned())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
 }
 
 impl Sessions {
@@ -85,6 +106,7 @@ impl Sessions {
                 data_dir,
                 readiness_timeout,
                 registry: Registry::new(),
+                cache_locks: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -96,6 +118,10 @@ impl Sessions {
     /// Session is registered before provisioning, so a concurrent `end` can
     /// always find it; a failed provision tears down what it created and
     /// drops the registry entry again.
+    ///
+    /// Provisioning is serialized per setup-cache key: Sessions resolving to
+    /// the same key (same workspace and setup inputs) share cache volumes, so
+    /// each waits for the previous one to finish before touching them.
     pub async fn create(&self, params: &SessionCreateParams) -> Outcome<SessionData> {
         let config = match load_workspace_config(Path::new(&params.workspace)) {
             Ok(config) => config,
@@ -119,6 +145,14 @@ impl Sessions {
                 ));
             }
         };
+        // Serialize provisioning for Sessions resolving to the same setup-cache
+        // key (same canonical workspace and setup inputs): they share cache
+        // volumes, so setup must never mutate one concurrently. The guard is
+        // held until `create` returns, so a concurrent Session either sees the
+        // completed marker and skips setup or reruns it against a settled cache.
+        let cache_lock = self.inner.cache_lock(plan.cache.key());
+        let _cache_guard = cache_lock.lock_owned().await;
+
         let entry = Arc::new(Entry::new(params.workspace.clone(), params.name.clone()));
         // Take the lifecycle lock before publishing the entry, so a concurrent
         // `end` cannot tear down a half-built Environment.
@@ -297,8 +331,8 @@ mod tests {
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use tessik_protocol::{
-        INVALID_CONFIG, Outcome, SETUP_FAILED, ServiceState, SessionCreateParams, SessionData,
-        SessionEndParams, SessionId, SessionState,
+        INVALID_CONFIG, Outcome, PROVISION_FAILED, SETUP_FAILED, ServiceState, SessionCreateParams,
+        SessionData, SessionEndParams, SessionId, SessionState,
     };
     use tessik_testkit::FakeRuntime;
 
@@ -1202,6 +1236,103 @@ readiness = { tcp_port = 5432 }
                 .get(volume.as_str())
                 .is_some(),
             "the next Session should recreate the cache volume"
+        );
+    }
+
+    #[tokio::test]
+    async fn unremovable_stale_marker_fails_provisioning_without_running_setup() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut harness = Harness::new();
+        let workspace = harness.write_config();
+        let sessions = harness.sessions(Duration::from_millis(1500)).await;
+
+        let first = create(&sessions, &workspace, None).await;
+        assert_eq!(first.state, SessionState::Ready);
+        let volume = created_volumes(&invocations(&harness.fake))
+            .into_iter()
+            .next()
+            .expect("the first Session creates a cache volume");
+        let _ = sessions
+            .end(&SessionEndParams {
+                session_id: first.session_id,
+            })
+            .await;
+        assert_eq!(
+            markers(harness.data.path()).len(),
+            1,
+            "a completed setup records a marker"
+        );
+
+        // A volume can disappear between Sessions; the marker then lies.
+        let status = std::process::Command::new(harness.fake.binary())
+            .args(["volume", "rm", &volume])
+            .envs(harness.fake.env())
+            .status()
+            .expect("run the fake runtime");
+        assert!(status.success(), "removing the cache volume should succeed");
+
+        // Make removing the stale marker fail, so provisioning cannot clear it.
+        let marker_dir = harness.data.path().join("setup-cache");
+        fs::set_permissions(&marker_dir, fs::Permissions::from_mode(0o555))
+            .expect("make the marker directory read-only");
+        harness.fake.clear_trace().expect("clear trace");
+
+        let outcome = sessions
+            .create(&SessionCreateParams {
+                workspace: workspace.clone(),
+                name: None,
+            })
+            .await;
+        let error = match outcome {
+            Outcome::Error { error } => error,
+            other => panic!("expected a provisioning failure, got {other:?}"),
+        };
+        assert_eq!(error.code, PROVISION_FAILED);
+        let data = error.data.expect("provisioning failure data");
+        assert_eq!(data["step"], "cache");
+        let traced = invocations(&harness.fake);
+        assert!(
+            !traced.iter().any(|argv| is_setup_exec(argv)),
+            "a rerun must never start with a marker the cache cannot trust: {traced:?}"
+        );
+
+        // Once the marker can be cleared, the next Session reruns setup.
+        fs::set_permissions(&marker_dir, fs::Permissions::from_mode(0o755))
+            .expect("restore the marker directory");
+        harness.fake.clear_trace().expect("clear trace");
+        let second = create(&sessions, &workspace, None).await;
+        assert_eq!(second.state, SessionState::Ready);
+        let invocations = invocations(&harness.fake);
+        assert!(
+            invocations.iter().any(|argv| is_setup_exec(argv)),
+            "a cleared marker should rerun setup: {invocations:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_sessions_for_one_workspace_run_setup_once() {
+        let mut harness = Harness::new();
+        let workspace = harness.write_config();
+        let sessions = harness.sessions(Duration::from_millis(1500)).await;
+
+        let (first, second) = tokio::join!(
+            create(&sessions, &workspace, None),
+            create(&sessions, &workspace, None),
+        );
+
+        assert_eq!(first.state, SessionState::Ready);
+        assert_eq!(second.state, SessionState::Ready);
+        assert_ne!(first.session_id, second.session_id);
+
+        let invocations = invocations(&harness.fake);
+        let setup_runs = invocations
+            .iter()
+            .filter(|argv| is_setup_exec(argv))
+            .count();
+        assert_eq!(
+            setup_runs, 1,
+            "two Sessions sharing a cache key must run setup once: {invocations:?}"
         );
     }
 }
