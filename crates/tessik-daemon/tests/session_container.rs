@@ -88,9 +88,12 @@ async fn container_setup_cache_skips_unchanged_lockfiles_and_reruns_after_change
     .await
     .expect("spawn tessikd");
 
+    // `session.create` may pull an image and wait out the readiness deadline
+    // (180 s by default), far beyond the client's 30 s request deadline.
     let client = Client::connect(daemon.socket_path())
         .await
-        .expect("connect typed client");
+        .expect("connect typed client")
+        .with_timeout(Duration::from_secs(300));
     let engine = resolve_engine();
 
     let runs_file = workspace.path().join(SETUP_RUNS_FILE);
