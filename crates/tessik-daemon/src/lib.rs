@@ -14,6 +14,9 @@ pub mod config;
 /// Container runtime detection, invocation, and lifecycle driver.
 pub mod runtime;
 
+/// Session provisioning, readiness, log capture, and teardown.
+pub mod session;
+
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write as _};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
@@ -27,10 +30,12 @@ use std::time::Duration;
 use clap::Parser;
 use serde_json::{Value, json};
 use tessik_protocol::paths::{INSTANCE_LOCK_FILE, PID_FILE};
+use tessik_protocol::tools::SESSION_CREATE_TOOL;
 use tessik_protocol::{
     ContractVersion, ContractVersionParams, ErrorCode, FrameError, Method, NOT_IMPLEMENTED,
-    Outcome, PathInputs, Request, Response, ToolCallParams, ToolError, UNKNOWN_SESSION,
-    UNKNOWN_TOOL, find_tool, init_logging, read_frame, resolve, tools, write_frame,
+    Outcome, PathInputs, Request, Response, SessionCreateParams, SessionData, SessionEndParams,
+    ToolCallParams, ToolError, UNKNOWN_SESSION, UNKNOWN_TOOL, find_tool, init_logging, read_frame,
+    resolve, tools, write_frame,
 };
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedWriteHalf;
@@ -40,6 +45,9 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tracing::Instrument;
+
+use crate::runtime::{DetectionConfig, RuntimeHandle};
+use crate::session::Sessions;
 
 /// How long in-flight connection tasks may keep running once shutdown begins.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -56,6 +64,16 @@ const MAX_IN_FLIGHT: usize = 128;
 ///
 /// Mirrors the protocol constant so clients and daemons agree on one value.
 pub const EXIT_ALREADY_RUNNING: i32 = tessik_protocol::EXIT_ALREADY_RUNNING;
+
+/// State every connection shares for the life of the daemon.
+///
+/// Each connection holds its own `Arc` to the same value, so a Session created
+/// on one connection is visible to the others. The session store owns its own
+/// locking, so this state adds none.
+struct DaemonState {
+    /// Session lifecycle service behind `session.create` and `session.end`.
+    sessions: Sessions,
+}
 
 /// Command-line arguments for the `tessikd` daemon.
 #[derive(Debug, Parser)]
@@ -262,6 +280,15 @@ pub async fn run(args: Args) -> Result<(), DaemonError> {
     )?;
     prepare_directory(&paths.data_dir, paths.owns_data_dir, DirectoryKind::Data)?;
 
+    // The session store only records this directory, so it is built after the
+    // directory exists and before any connection can reach it.
+    let state = Arc::new(DaemonState {
+        sessions: Sessions::new(
+            RuntimeHandle::new(DetectionConfig::default()),
+            paths.data_dir.clone(),
+        ),
+    });
+
     // Held until `run` returns, which releases the advisory lock. The lock
     // file itself stays on disk so the next instance can reuse it.
     let _instance_lock = acquire_instance_lock(&paths.runtime_dir, &paths.socket)?;
@@ -304,7 +331,7 @@ pub async fn run(args: Args) -> Result<(), DaemonError> {
             _ = sigint.recv() => break,
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
-                    connections.spawn(serve_connection(stream));
+                    connections.spawn(serve_connection(stream, Arc::clone(&state)));
                 }
                 Err(error) => {
                     tracing::error!("failed to accept a connection: {error}");
@@ -571,8 +598,9 @@ async fn remove_socket(path: &Path) -> Result<(), DaemonError> {
 /// write half and drains a bounded queue of responses. Known non-handshake
 /// methods are dispatched on their own tasks, each holding one in-flight
 /// permit, so a connection can pipeline requests while responses are written
-/// as they complete and correlated by id.
-async fn serve_connection(stream: UnixStream) {
+/// as they complete and correlated by id. Every request reaches the same
+/// [`DaemonState`], so Sessions are shared across connections.
+async fn serve_connection(stream: UnixStream, state: Arc<DaemonState>) {
     let (read_half, write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
     let (responses, queued) = mpsc::channel::<Response>(MAX_IN_FLIGHT);
@@ -631,8 +659,10 @@ async fn serve_connection(stream: UnixStream) {
                 let response = async {
                     tracing::info!("handling request");
                     match method {
-                        Some(Method::ContractVersion) => negotiate(&request, &negotiated),
-                        _ => dispatch(&request, false),
+                        Some(Method::ContractVersion) => {
+                            negotiate(&request, &negotiated, &state).await
+                        }
+                        _ => dispatch(&request, false, &state).await,
                     }
                 }
                 .instrument(span)
@@ -650,10 +680,11 @@ async fn serve_connection(stream: UnixStream) {
                     break;
                 };
                 let responses = responses.clone();
+                let state = Arc::clone(&state);
                 tokio::spawn(
                     async move {
                         tracing::info!("handling request");
-                        let response = dispatch(&request, snapshot);
+                        let response = dispatch(&request, snapshot, &state).await;
                         let _ = responses.send(response).await;
                         drop(permit);
                     }
@@ -689,8 +720,9 @@ async fn write_responses(mut write_half: OwnedWriteHalf, mut queued: mpsc::Recei
 /// check, then params. Unknown methods stay `unknown_method` whether or not the
 /// connection has negotiated. The handshake envelope is produced here too so
 /// every decoded request has exactly one mapping site; the state transition
-/// itself belongs to [`negotiate`].
-fn dispatch(request: &Request, negotiated: bool) -> Response {
+/// itself belongs to [`negotiate`]. The session methods are awaited on this
+/// task, so their response arrives through the same queue as every other one.
+async fn dispatch(request: &Request, negotiated: bool, state: &DaemonState) -> Response {
     let Some(method) = Method::from_name(&request.method) else {
         return Response::error(
             Some(request.id),
@@ -711,15 +743,17 @@ fn dispatch(request: &Request, negotiated: bool) -> Response {
     match method {
         Method::ContractVersion => handshake_response(request),
         Method::ToolsList => tools_list(request.id),
-        Method::ToolsCall => tools_call(request),
+        Method::ToolsCall => tools_call(request, state).await,
+        Method::SessionCreate => session_create(request, state).await,
+        Method::SessionEnd => session_end(request, state).await,
         other => not_implemented(request.id, other),
     }
 }
 
 /// Handles the `contract.version` handshake, including a repeat on an already
 /// negotiated connection, and is the only writer of the negotiation flag.
-fn negotiate(request: &Request, negotiated: &AtomicBool) -> Response {
-    let response = dispatch(request, negotiated.load(Ordering::Acquire));
+async fn negotiate(request: &Request, negotiated: &AtomicBool, state: &DaemonState) -> Response {
+    let response = dispatch(request, negotiated.load(Ordering::Acquire), state).await;
     // Only an accepted handshake unlocks the connection; a refused or
     // malformed one leaves the state untouched.
     if response.error.is_none() {
@@ -788,12 +822,81 @@ fn tools_list(id: u64) -> Response {
     )
 }
 
+/// Decodes `session.create` params and provisions a Session.
+///
+/// A params payload that is not `{workspace, name?}` fails on the protocol
+/// channel; every failure after that is a domain failure from the session
+/// store, which already reports `invalid_config`, `runtime_unavailable`,
+/// `provision_failed`, and `setup_failed` with their own data.
+async fn session_create(request: &Request, state: &DaemonState) -> Response {
+    let params: SessionCreateParams = match serde_json::from_value(request.params.clone()) {
+        Ok(params) => params,
+        Err(error) => {
+            return Response::error(
+                Some(request.id),
+                ErrorCode::InvalidParams,
+                format!("session.create requires a workspace path and optional name: {error}"),
+            );
+        }
+    };
+
+    session_envelope(
+        request.id,
+        Method::SessionCreate,
+        state.sessions.create(&params).await,
+    )
+}
+
+/// Decodes `session.end` params and ends the Session it names.
+///
+/// Ending an unknown id is not a protocol error: the session store answers
+/// `ok` with an `ended` result and no Workspace, matching the contract.
+async fn session_end(request: &Request, state: &DaemonState) -> Response {
+    let params: SessionEndParams = match serde_json::from_value(request.params.clone()) {
+        Ok(params) => params,
+        Err(error) => {
+            return Response::error(
+                Some(request.id),
+                ErrorCode::InvalidParams,
+                format!("session.end requires a UUID session_id: {error}"),
+            );
+        }
+    };
+
+    session_envelope(
+        request.id,
+        Method::SessionEnd,
+        state.sessions.end(&params).await,
+    )
+}
+
+/// Serializes a typed session outcome as the JSON-RPC result of a method.
+///
+/// The session methods carry [`SessionData`] rather than a free-form [`Value`],
+/// so this mirrors [`tool_envelope`] for that concrete payload instead of
+/// converting through JSON twice.
+fn session_envelope(id: u64, method: Method, outcome: Outcome<SessionData>) -> Response {
+    match serde_json::to_value(outcome) {
+        Ok(result) => Response::success(id, result),
+        Err(error) => Response::error(
+            Some(id),
+            ErrorCode::Internal,
+            format!(
+                "failed to serialize the {} outcome: {error}",
+                method.as_str()
+            ),
+        ),
+    }
+}
+
 /// Validates a `tools.call` request and routes it to its Tool.
 ///
 /// The order is part of the contract: params, then the Tool lookup, then the
 /// session rule, and only then the session lookup. An unknown Tool therefore
-/// reports `unknown_tool` even when its Session is also unknown.
-fn tools_call(request: &Request) -> Response {
+/// reports `unknown_tool` even when its Session is also unknown, and a
+/// well-formed id that names no live Session reports `unknown_session` before
+/// its Tool's implementation is consulted.
+async fn tools_call(request: &Request, state: &DaemonState) -> Response {
     let params = match ToolCallParams::from_value(request.params.clone()) {
         Ok(params) => params,
         Err(error) => return Response::error(Some(request.id), ErrorCode::InvalidParams, error),
@@ -819,20 +922,32 @@ fn tools_call(request: &Request) -> Response {
                 format!("tool {} requires a session_id", tool.name),
             );
         };
-        // No session store exists yet, so every well-formed id is unknown.
-        return domain_error(
-            request.id,
-            Method::ToolsCall,
-            ToolError::with_data(
-                UNKNOWN_SESSION,
-                format!("unknown session: {session_id}"),
-                json!({ "session_id": session_id.to_string() }),
-            ),
-        );
+        if !state.sessions.exists(&session_id) {
+            return domain_error(
+                request.id,
+                Method::ToolsCall,
+                ToolError::with_data(
+                    UNKNOWN_SESSION,
+                    format!("unknown session: {session_id}"),
+                    json!({ "session_id": session_id.to_string() }),
+                ),
+            );
+        }
+        // `session_end` is the only Session-taking Tool whose Feature landed;
+        // the rest still report `not_implemented` for a live Session.
+        if tool.name == "session_end" {
+            let params = SessionEndParams { session_id };
+            return session_envelope(
+                request.id,
+                Method::ToolsCall,
+                state.sessions.end(&params).await,
+            );
+        }
+        return tool_not_implemented(request.id, tool.name);
     }
 
-    // The remaining Tools (`session_create`) create their own Session, so a
-    // caller-supplied one cannot be honoured.
+    // `session_create` opens its own Session, so a caller-supplied one cannot
+    // be honoured.
     if params.session_id.is_some() {
         return Response::error(
             Some(request.id),
@@ -841,7 +956,29 @@ fn tools_call(request: &Request) -> Response {
         );
     }
 
-    tool_not_implemented(request.id, tool.name)
+    if tool.name != SESSION_CREATE_TOOL {
+        return tool_not_implemented(request.id, tool.name);
+    }
+
+    let create: SessionCreateParams = match serde_json::from_value(params.arguments.clone()) {
+        Ok(params) => params,
+        Err(error) => {
+            return Response::error(
+                Some(request.id),
+                ErrorCode::InvalidParams,
+                format!(
+                    "tool {} requires a workspace path and optional name: {error}",
+                    tool.name
+                ),
+            );
+        }
+    };
+
+    session_envelope(
+        request.id,
+        Method::ToolsCall,
+        state.sessions.create(&create).await,
+    )
 }
 
 /// Serializes a domain envelope as the JSON-RPC result of a method.

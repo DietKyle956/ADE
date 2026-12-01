@@ -16,10 +16,10 @@ fn assert_literal_contract_version(version: &ContractVersion) {
         version.min_client_major, 1,
         "unexpected minimum client major"
     );
-    assert!(
-        version.capabilities.is_empty(),
-        "unexpected capabilities: {:?}",
-        version.capabilities
+    assert_eq!(
+        version.capabilities,
+        vec!["environment".to_owned()],
+        "unexpected capabilities"
     );
 }
 
