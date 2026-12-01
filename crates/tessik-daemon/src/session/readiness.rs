@@ -12,6 +12,8 @@ use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::time::{Instant, sleep, timeout};
 
+use crate::runtime::{ContainerStatus, Runtime};
+
 use super::provision::ServiceRun;
 
 /// How often a not-yet-ready Service is probed.
@@ -65,6 +67,35 @@ pub(crate) async fn wait_until_ready(services: &mut [ServiceRun], readiness_time
             return;
         }
         sleep((deadline - now).min(PROBE_INTERVAL)).await;
+    }
+}
+
+/// Marks not-ready Services whose container has exited as failed.
+///
+/// A Service still not ready after the readiness deadline may simply be slow,
+/// or its container may have crashed. One inspect per not-ready Service
+/// distinguishes the two: an exited (or unrecognized) container reports
+/// `failed` and records the exit code alongside the last probe error, while a
+/// running container stays `starting`. An inspection failure leaves the
+/// Service starting, since readiness already bounded the wait.
+pub(crate) async fn report_exited(runtime: &Runtime, services: &mut [ServiceRun]) {
+    for run in services.iter_mut().filter(|run| !run.ready) {
+        let Ok(state) = runtime.inspect_container(&run.container).await else {
+            continue;
+        };
+        if !matches!(
+            state.status,
+            ContainerStatus::Exited | ContainerStatus::Unknown(_)
+        ) {
+            continue;
+        }
+        run.failed = true;
+        let code = state.exit_code.unwrap_or(-1);
+        let exited = format!("container exited with code {code}");
+        run.last_error = Some(match run.last_error.take() {
+            Some(probe) => format!("{exited}: {probe}"),
+            None => exited,
+        });
     }
 }
 

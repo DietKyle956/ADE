@@ -9,6 +9,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use tessik_daemon::runtime::SESSION_LABEL;
 use tessik_protocol::{
     Client, LOG_TAIL_LIMIT, Method, Outcome, ServiceRole, ServiceState, SessionCreateParams,
     SessionData, SessionEndParams, SessionId, SessionState,
@@ -16,9 +17,6 @@ use tessik_protocol::{
 use tessik_testkit::{DaemonPaths, TestDaemon, TestDaemonConfig, Workspace};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-
-/// Label the daemon stamps on every container, network, and Session volume.
-const SESSION_LABEL: &str = "dev.tessik.session";
 
 /// Fixture Workspace: only the pinned `APP_IMAGE` runs the app Service.
 const WORKSPACE_CONFIG: &str = r#"app_url = "http://127.0.0.1:3000"

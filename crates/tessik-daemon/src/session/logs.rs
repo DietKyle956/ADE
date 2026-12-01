@@ -82,6 +82,10 @@ fn floor_char_boundary(text: &str, mut index: usize) -> usize {
 }
 
 /// Turns a Service name into a single safe log file stem.
+///
+/// Service log names keep case and dots for operator readability, unlike the
+/// engine-safe lowercase volume slugs built in `provision`; the two never need
+/// to agree.
 fn file_name(service: &str) -> String {
     let name: String = service
         .chars()

@@ -18,8 +18,8 @@ use crate::config::{
     APP_IMAGE, ServiceConfig, ServiceRole as ConfigRole, WORKSPACE_MOUNT, WorkspaceConfig,
 };
 use crate::runtime::{
-    ContainerSpec, Labels, Mount, ROLE_LABEL, Runtime, RuntimeError, SERVICE_LABEL, SESSION_LABEL,
-    WORKSPACE_LABEL,
+    ContainerSpec, ContainerStatus, Labels, Mount, ROLE_LABEL, Runtime, RuntimeError,
+    SERVICE_LABEL, SESSION_LABEL, WORKSPACE_LABEL,
 };
 
 use super::logs;
@@ -100,6 +100,7 @@ impl Plan {
                 readiness_port: readiness_port(service),
                 host_ports: BTreeMap::new(),
                 ready: false,
+                failed: false,
                 last_error: None,
                 log_tail: String::new(),
             })
@@ -122,6 +123,8 @@ pub(crate) struct ServiceRun {
     pub(crate) host_ports: BTreeMap<u16, u16>,
     /// Whether the readiness probe succeeded.
     pub(crate) ready: bool,
+    /// Whether the container was observed exited after readiness.
+    pub(crate) failed: bool,
     /// Last readiness failure for a Service that is not ready.
     pub(crate) last_error: Option<String>,
     /// Bounded tail of this Service's captured log.
@@ -140,6 +143,8 @@ impl ServiceRun {
             role: self.role,
             state: if self.ready {
                 ServiceState::Ready
+            } else if self.failed {
+                ServiceState::Failed
             } else {
                 ServiceState::Starting
             },
@@ -287,7 +292,7 @@ pub(crate) async fn provision(
     inspect(runtime, &mut runs[app_index]).await?;
 
     let setup = &config.setup;
-    let output = runtime
+    match runtime
         .exec(
             &app_container,
             &setup.command,
@@ -296,18 +301,33 @@ pub(crate) async fn provision(
             SETUP_TIMEOUT,
         )
         .await
-        .map_err(|error| failure("setup", Some(runs[app_index].service.name.clone()), error))?;
-    logs::append_setup(
-        &plan.log_dir,
-        &runs[app_index].service.name,
-        &output.stdout,
-        &output.stderr,
-    );
-    if output.exit_code != 0 {
-        return Err(ProvisionFailure::Setup {
-            exit_code: output.exit_code,
-            stderr_tail: output.stderr,
-        });
+    {
+        Ok(output) => {
+            logs::append_setup(
+                &plan.log_dir,
+                &runs[app_index].service.name,
+                &output.stdout,
+                &output.stderr,
+            );
+            // A dead container reports its own failure through readiness as a
+            // failed Service; only a setup command that exits nonzero while
+            // the container still runs is a setup failure.
+            if output.exit_code != 0 && !container_exited(runtime, &app_container).await {
+                return Err(ProvisionFailure::Setup {
+                    exit_code: output.exit_code,
+                    stderr_tail: output.stderr,
+                });
+            }
+        }
+        Err(error) => {
+            if !container_exited(runtime, &app_container).await {
+                return Err(failure(
+                    "setup",
+                    Some(runs[app_index].service.name.clone()),
+                    error,
+                ));
+            }
+        }
     }
 
     for (index, run) in runs.iter_mut().enumerate() {
@@ -322,6 +342,17 @@ pub(crate) async fn provision(
     }
 
     Ok(())
+}
+
+/// Reports whether a container has exited or reports an unknown status.
+async fn container_exited(runtime: &Runtime, container: &str) -> bool {
+    match runtime.inspect_container(container).await {
+        Ok(state) => matches!(
+            state.status,
+            ContainerStatus::Exited | ContainerStatus::Unknown(_)
+        ),
+        Err(_) => false,
+    }
 }
 
 /// Inspects a started container and records its published host ports.

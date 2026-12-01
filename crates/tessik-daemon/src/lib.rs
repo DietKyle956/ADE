@@ -892,10 +892,9 @@ fn session_envelope(id: u64, method: Method, outcome: Outcome<SessionData>) -> R
 /// Validates a `tools.call` request and routes it to its Tool.
 ///
 /// The order is part of the contract: params, then the Tool lookup, then the
-/// session rule, and only then the session lookup. An unknown Tool therefore
-/// reports `unknown_tool` even when its Session is also unknown, and a
-/// well-formed id that names no live Session reports `unknown_session` before
-/// its Tool's implementation is consulted.
+/// session rule, then `session_end` (which ends even an unknown id), and only
+/// for every other Session-taking Tool the session lookup, so an unknown Tool
+/// reports `unknown_tool` even when its Session is also unknown.
 async fn tools_call(request: &Request, state: &DaemonState) -> Response {
     let params = match ToolCallParams::from_value(request.params.clone()) {
         Ok(params) => params,
@@ -922,6 +921,17 @@ async fn tools_call(request: &Request, state: &DaemonState) -> Response {
                 format!("tool {} requires a session_id", tool.name),
             );
         };
+        // `session_end` is the only Session-taking Tool whose Feature landed,
+        // so it reaches the store before the lookup and ends an unknown id
+        // cleanly instead of reporting `unknown_session`.
+        if tool.name == "session_end" {
+            let params = SessionEndParams { session_id };
+            return session_envelope(
+                request.id,
+                Method::ToolsCall,
+                state.sessions.end(&params).await,
+            );
+        }
         if !state.sessions.exists(&session_id) {
             return domain_error(
                 request.id,
@@ -931,16 +941,6 @@ async fn tools_call(request: &Request, state: &DaemonState) -> Response {
                     format!("unknown session: {session_id}"),
                     json!({ "session_id": session_id.to_string() }),
                 ),
-            );
-        }
-        // `session_end` is the only Session-taking Tool whose Feature landed;
-        // the rest still report `not_implemented` for a live Session.
-        if tool.name == "session_end" {
-            let params = SessionEndParams { session_id };
-            return session_envelope(
-                request.id,
-                Method::ToolsCall,
-                state.sessions.end(&params).await,
             );
         }
         return tool_not_implemented(request.id, tool.name);

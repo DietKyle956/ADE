@@ -129,6 +129,7 @@ impl Sessions {
         {
             Ok(()) => {
                 readiness::wait_until_ready(&mut runs, self.inner.readiness_timeout).await;
+                readiness::report_exited(&runtime, &mut runs).await;
                 for run in &mut runs {
                     let captured =
                         logs::capture(&runtime, &run.container, &plan.log_dir, &run.service.name)
@@ -762,6 +763,40 @@ readiness = { tcp_port = 5432 }
                 .all(|service| service.state == ServiceState::Exited)
         );
         assert_no_resources(&harness.fake);
+    }
+
+    #[tokio::test]
+    async fn crashed_service_is_reported_as_failed() {
+        let mut harness = Harness::new();
+        let workspace = harness.write_config();
+        harness
+            .fake
+            .scenario(json!({"crash_on_start": ["web"]}))
+            .expect("scenario");
+        let sessions = harness.sessions(Duration::from_millis(500)).await;
+
+        let data = match sessions
+            .create(&SessionCreateParams {
+                workspace,
+                name: None,
+            })
+            .await
+        {
+            Outcome::Degraded { data } => data,
+            other => panic!("expected degraded session, got {other:?}"),
+        };
+        let id = data.session_id;
+        assert_eq!(data.state, SessionState::Degraded);
+
+        let web = &data.services[0];
+        assert_eq!(web.state, ServiceState::Failed);
+        let error = web.last_error.as_deref().expect("failed Service error");
+        assert!(
+            error.contains("container exited with code 1"),
+            "last_error names the exit code: {error}"
+        );
+
+        let _ = sessions.end(&SessionEndParams { session_id: id }).await;
     }
 
     #[tokio::test]

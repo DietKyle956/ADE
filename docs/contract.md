@@ -180,13 +180,17 @@ Session. Params:
 {"workspace":"/home/dev/app","name":"checkout-flow"}
 ```
 
-- `workspace` is required. It is the absolute path of the Workspace directory
-  that holds `tessik.toml`. A missing or relative path is `invalid_config`.
+- `workspace` is a required string. A missing or non-string `workspace` fails
+  with the `invalid_params` protocol error.
+- `workspace` must be the absolute path of the Workspace directory that holds
+  `tessik.toml`. A relative path is `invalid_config`.
 - `name` is an optional label carried on the Session result.
 
-`session.create` validates before it touches the container runtime. A missing
-or relative `workspace`, an unreadable `tessik.toml`, or any configuration
-rule failure is `invalid_config`, and no runtime command runs.
+`session.create` decodes its params before anything else; a missing or
+non-string `workspace` is `invalid_params`. It then validates before it touches
+the container runtime: a relative `workspace`, a path that is not a directory,
+an unreadable `tessik.toml`, or any configuration rule failure is
+`invalid_config`, and no runtime command runs.
 
 It then performs these steps in order:
 
@@ -194,15 +198,20 @@ It then performs these steps in order:
 2. Create a private network for the Session, one labelled container per
    declared Service, the Workspace mount, and one named volume per declared
    cache directory.
-3. Run the Setup command in the app container. A nonzero exit is
-   `setup_failed`, and everything the attempt created is removed.
-4. Start the Services in declaration order and TCP-probe each Service's
-   readiness port until every Service is ready or the readiness deadline
-   expires.
+3. Start the app Service's container; it must be running before setup can
+   execute.
+4. Run the Setup command in the app container, appending its output to the app
+   Service's captured log. A nonzero exit is `setup_failed`, and everything
+   the attempt created is removed.
+5. Start the remaining Services in declaration order.
+6. TCP-probe each Service's readiness port until every Service is ready or the
+   readiness deadline expires.
+
+The app container starts first because setup runs inside it; the remaining
+Services start in declaration order.
 
 The Workspace is bind-mounted read-write at `/workspace` on the app Service
-only. Each declared cache directory gets one named volume. Setup output is
-appended to the app Service's captured log.
+only. Each declared cache directory gets one named volume.
 
 The readiness deadline defaults to 180 seconds and is overridden by
 `TESSIK_READINESS_TIMEOUT_MS`, in milliseconds.
@@ -217,10 +226,13 @@ A Session that reaches ready returns `ok`; an expired deadline returns
 - `state` is `ready` or `degraded` in a `session.create` result, and `ended` in
   a `session.end` result.
 - Service `state` is `starting`, `ready`, `failed`, or `exited`.
+- A Service whose container exits before it becomes ready is reported `failed`,
+  and `last_error` names the exit code.
 - Service `role` is `app` or `backing`.
 - `endpoint` is a `http://127.0.0.1:<port>` URL when the Service published a
   port, and is omitted when it published none.
-- `restart_count` is the number of times the supervisor restarted the Service.
+- `restart_count` is always `0` in this build; supervision that restarts
+  Services has not landed.
 - `last_error` is present only when the Service recorded a failure.
 - `log_tail` carries the final 4096 bytes of the Service log, prefixed with
   `[truncated N bytes]` when earlier bytes were dropped.
