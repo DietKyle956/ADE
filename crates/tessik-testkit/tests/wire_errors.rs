@@ -159,10 +159,10 @@ fn assert_literal_contract_version(version: &ContractVersion) {
         version.min_client_major, 1,
         "unexpected minimum client major"
     );
-    assert!(
-        version.capabilities.is_empty(),
-        "unexpected capabilities: {:?}",
-        version.capabilities
+    assert_eq!(
+        version.capabilities,
+        vec!["environment".to_owned()],
+        "unexpected capabilities"
     );
 }
 
@@ -442,8 +442,12 @@ async fn raw_enumerated_method_after_handshake_returns_not_implemented_envelope(
         .await;
     assert_not_implemented(&gc, 41, "gc");
 
-    let session = connection.round_trip(&session_create_request(42)).await;
-    assert_not_implemented(&session, 42, "session.create");
+    // `session.create` is routed now that Environments exist, so this checks a
+    // method the build still leaves unimplemented.
+    let snapshot = connection
+        .round_trip(&request_line(42, "snapshot.list", json!({})))
+        .await;
+    assert_not_implemented(&snapshot, 42, "snapshot.list");
 
     daemon
         .shutdown()

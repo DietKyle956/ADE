@@ -90,10 +90,13 @@ static TOOLS: LazyLock<[ToolDefinition; TOOL_COUNT]> = LazyLock::new(|| {
     [
         ToolDefinition {
             name: "session_create",
-            description: "Create a new browser session and return its identifier.",
+            description: "Provision an Environment for a Workspace and return the ready Session.",
             input_schema: schema(
-                json!({ "name": { "type": "string", "description": "Optional session label." } }),
-                &[],
+                json!({
+                    "workspace": { "type": "string", "description": "Absolute Workspace path." },
+                    "name": { "type": "string", "description": "Optional session label." },
+                }),
+                &["workspace"],
             ),
         },
         ToolDefinition {

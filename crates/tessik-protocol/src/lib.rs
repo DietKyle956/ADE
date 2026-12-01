@@ -23,13 +23,17 @@ pub use frame::{FrameError, MAX_FRAME_SIZE, read_frame, write_frame};
 pub use logging::{LOG_FILTER_ENV, init_logging};
 pub use method::Method;
 pub use outcome::{
-    INVALID_CONFIG, NOT_IMPLEMENTED, Outcome, ToolError, UNKNOWN_SESSION, UNKNOWN_TOOL,
+    INVALID_CONFIG, NOT_IMPLEMENTED, Outcome, PROVISION_FAILED, RUNTIME_UNAVAILABLE, SETUP_FAILED,
+    ToolError, UNKNOWN_SESSION, UNKNOWN_TOOL,
 };
 pub use paths::{
     DataPath, PathError, PathInputs, ResolvedPaths, SocketPath, resolve, resolve_data_dir,
     resolve_socket,
 };
-pub use session::SessionId;
+pub use session::{
+    LOG_TAIL_LIMIT, ServiceRole, ServiceState, ServiceStatus, SessionCreateParams, SessionData,
+    SessionEndParams, SessionId, SessionState,
+};
 pub use spawn::{DAEMON_BIN_ENV, DEFAULT_SPAWN_DEADLINE, SpawnOptions, connect_or_spawn};
 pub use tools::{TOOL_COUNT, ToolCallParams, ToolDefinition, find as find_tool, tools};
 pub use wire::{ErrorObject, JSONRPC_VERSION, Request, Response};
