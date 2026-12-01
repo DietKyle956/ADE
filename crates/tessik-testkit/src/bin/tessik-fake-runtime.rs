@@ -15,8 +15,8 @@
 use std::env;
 use std::fs;
 use std::fs::OpenOptions;
-use std::io::{self, Write};
-use std::net::TcpListener;
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio, exit};
 use std::thread;
@@ -85,7 +85,7 @@ fn run(command: &str, args: &[String], scenario: &Scenario) -> i32 {
             0
         }
         "network" => with_state(|state| network_command(state, args)),
-        "volume" => with_state(|state| volume_command(state, args)),
+        "volume" => with_state(|state| volume_command(state, args, scenario)),
         "create" => with_state(|state| create_container(state, args, scenario)),
         "inspect" => with_state(|state| inspect_container(state, args)),
         "start" => with_state(|state| start_container(state, args, scenario)),
@@ -107,7 +107,8 @@ fn run(command: &str, args: &[String], scenario: &Scenario) -> i32 {
 /// The optional scenario document steering this fake runtime.
 ///
 /// A missing, empty, or malformed file falls back to the defaults: rootful,
-/// no failures, no delay, no preloaded logs.
+/// no failures, no delay, no preloaded logs, and a `200` HTTP answer for every
+/// held port (`http_status` maps a container name or service label to a code).
 struct Scenario {
     value: Value,
 }
@@ -193,6 +194,28 @@ impl Scenario {
             return Some((code, stdout, stderr));
         }
         None
+    }
+
+    /// Returns the HTTP status a bound port should answer with.
+    ///
+    /// `http_status` maps a container name or its `dev.tessik.service` label to
+    /// a status code, using the same matching rule as the other per-container
+    /// scenario keys: the container name wins when both match. A missing key,
+    /// an unknown container, or an unusable code answers `200`.
+    fn http_status(&self, name: &str, service: Option<&str>) -> u16 {
+        let Some(entries) = self.value.get("http_status").and_then(Value::as_object) else {
+            return DEFAULT_HTTP_STATUS;
+        };
+        let lookup = if entries.contains_key(name) {
+            Some(name)
+        } else {
+            service
+        };
+        lookup
+            .and_then(|lookup| entries.get(lookup))
+            .and_then(Value::as_u64)
+            .and_then(|code| u16::try_from(code).ok())
+            .unwrap_or(DEFAULT_HTTP_STATUS)
     }
 
     /// Reads a string array, defaulting to empty.
@@ -339,7 +362,9 @@ fn cleanup(state: &Path) -> i32 {
 ///
 /// The holder binds one ephemeral loopback listener per declared container
 /// port, publishes the assigned host ports atomically, then blocks until a
-/// stop marker appears (or its lifetime cap expires). It closes the listeners
+/// stop marker appears (or its lifetime cap expires). Every listener serves a
+/// minimal HTTP/1.1 answer so an HTTP health probe can succeed or fail; a bare
+/// TCP connect still succeeds and is simply closed. It closes the listeners
 /// before deleting the port document, so an observer that sees the document
 /// disappear is guaranteed the ports are already closed.
 fn hold(args: &[String]) -> i32 {
@@ -350,6 +375,9 @@ fn hold(args: &[String]) -> i32 {
     let Some(container) = load_container(&state, name) else {
         return FAILURE_EXIT;
     };
+    let service = container["labels"]["dev.tessik.service"]
+        .as_str()
+        .map(str::to_owned);
 
     let mut listeners = Vec::new();
     let mut bound = Vec::new();
@@ -357,6 +385,11 @@ fn hold(args: &[String]) -> i32 {
         let Ok(listener) = TcpListener::bind(("127.0.0.1", 0)) else {
             return FAILURE_EXIT;
         };
+        // A nonblocking listener lets the holder keep polling its stop marker
+        // while accepting every pending connection on each pass.
+        if listener.set_nonblocking(true).is_err() {
+            return FAILURE_EXIT;
+        }
         let Ok(address) = listener.local_addr() else {
             return FAILURE_EXIT;
         };
@@ -373,6 +406,7 @@ fn hold(args: &[String]) -> i32 {
         if stop.exists() {
             break;
         }
+        accept_pending(&listeners, name, service.as_deref());
         thread::sleep(HOLDER_POLL_INTERVAL);
     }
 
@@ -380,6 +414,107 @@ fn hold(args: &[String]) -> i32 {
     let _ = fs::remove_file(ports_path(&state, name));
     let _ = fs::remove_file(stop);
     0
+}
+
+/// Accepts every pending connection on each listener, serving it in a thread.
+///
+/// Serving on a separate thread keeps a client that connects without sending a
+/// request from stalling the accept loop; that socket is closed once its
+/// request read times out.
+fn accept_pending(listeners: &[TcpListener], name: &str, service: Option<&str>) {
+    for listener in listeners {
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let name = name.to_owned();
+                    let service = service.map(str::to_owned);
+                    thread::spawn(move || serve_http(stream, &name, service.as_deref()));
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                // Would block means the backlog is drained; a listener-level
+                // failure just ends this pass and the holder retries.
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+/// Serves one connection with a minimal HTTP/1.1 response.
+///
+/// The request is read until the end of its header block. A client that sends
+/// nothing (a bare TCP readiness probe) or a truncated request gets its socket
+/// closed without a response. The scenario file is reloaded for every request,
+/// so a test can change the answer while the holder runs.
+fn serve_http(mut stream: TcpStream, name: &str, service: Option<&str>) {
+    if stream
+        .set_read_timeout(Some(HOLDER_REQUEST_TIMEOUT))
+        .is_err()
+    {
+        return;
+    }
+    if !read_request_head(&mut stream) {
+        return;
+    }
+    let status = Scenario::load().http_status(name, service);
+    let body = if status == DEFAULT_HTTP_STATUS {
+        "ok"
+    } else {
+        "unhealthy"
+    };
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}",
+        reason = status_reason(status),
+        length = body.len(),
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
+/// Reads a connection until the end of its HTTP header block.
+///
+/// Returns `false` when the client closes first, sends nothing before the read
+/// timeout, or overruns the request limit; the caller then closes the socket.
+/// Reading is bounded so one stalled client cannot hold a socket indefinitely.
+fn read_request_head(stream: &mut TcpStream) -> bool {
+    let mut request = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while request.len() < HOLDER_REQUEST_LIMIT {
+        match stream.read(&mut chunk) {
+            Ok(0) => return false,
+            Ok(read) => {
+                request.extend_from_slice(&chunk[..read]);
+                if request.windows(4).any(|window| window == &b"\r\n\r\n"[..]) {
+                    return true;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            // Includes the read timeout: the client never sent a request.
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// Maps an HTTP status code to its canonical reason phrase.
+fn status_reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "Unknown",
+    }
 }
 
 /// Runs `body` with the resolved state directory.
@@ -463,12 +598,13 @@ fn network_command(state: &Path, args: &[String]) -> i32 {
 }
 
 /// Dispatches `volume` subcommands.
-fn volume_command(state: &Path, args: &[String]) -> i32 {
+fn volume_command(state: &Path, args: &[String], scenario: &Scenario) -> i32 {
     let path = volumes_path(state);
     match args.first().map(String::as_str) {
-        Some("create") => create_volume(&path, &args[1..]),
+        Some("create") => create_volume(&path, &args[1..], scenario),
+        Some("inspect") => inspect_volume(&path, &args[1..]),
         Some("rm") => remove_named(&path, "volume", &args[1..]),
-        _ => fail("usage: volume create|rm ..."),
+        _ => fail("usage: volume create|rm|inspect ..."),
     }
 }
 
@@ -480,12 +616,51 @@ fn create_network(path: &Path, args: &[String]) -> i32 {
     create_labeled(path, "network", name, args)
 }
 
-/// Creates a labeled volume, rejecting a duplicate name.
-fn create_volume(path: &Path, args: &[String]) -> i32 {
+/// Creates a labeled volume, treating a duplicate name like Docker.
+///
+/// Creating an existing volume succeeds and prints its name, leaving the
+/// stored record untouched. An engine keyed by lockfile state relies on that
+/// idempotence: labels recorded by an earlier create must not be rewritten.
+/// The `volume_create_conflicts` scenario switches to Podman's behaviour
+/// instead: a duplicate name fails with exit 125 and an `already exists`
+/// message, which the driver must tolerate.
+fn create_volume(path: &Path, args: &[String], scenario: &Scenario) -> i32 {
     let Some(name) = last_positional(args) else {
         return fail("volume name is required");
     };
-    create_labeled(path, "volume", name, args)
+    let mut document = read_object(path);
+    if document.get(name).is_some() {
+        if scenario.flag("volume_create_conflicts") {
+            return fail(format!(
+                "volume with name {name} already exists: volume already exists"
+            ));
+        }
+        println!("{name}");
+        return 0;
+    }
+    document[name] = json!({ "labels": labels_object(args) });
+    let code = store_json(path, &document);
+    if code == 0 {
+        println!("{name}");
+    }
+    code
+}
+
+/// Prints the Docker-compatible inspect document for one volume.
+fn inspect_volume(path: &Path, args: &[String]) -> i32 {
+    let Some(name) = last_positional(args) else {
+        return fail("volume name is required");
+    };
+    let document = read_object(path);
+    let Some(record) = document.get(name) else {
+        return fail(format!("no such volume: {name}"));
+    };
+    let labels = record.get("labels").cloned().unwrap_or_else(|| json!({}));
+    println!(
+        "{}",
+        json!([{ "Name": name, "Driver": "local", "Labels": labels }])
+    );
+    0
 }
 
 /// Records `<name>: {"labels": {...}}` in `path`, rejecting duplicates.
@@ -774,6 +949,12 @@ const HOLDER_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const HOLDER_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often a stop re-checks for the released port document.
 const HOLDER_STOP_POLL: Duration = Duration::from_millis(5);
+/// How long the holder waits for a request head before closing a connection.
+const HOLDER_REQUEST_TIMEOUT: Duration = Duration::from_millis(250);
+/// Largest request head the holder buffers before closing a connection.
+const HOLDER_REQUEST_LIMIT: usize = 8192;
+/// The HTTP status a bound port answers with when the scenario is silent.
+const DEFAULT_HTTP_STATUS: u16 = 200;
 /// The log line a simulated crash appends to the container.
 const CRASH_LOG_LINE: &str = "fake runtime: simulated crash";
 
@@ -865,7 +1046,12 @@ fn halt_holder(state: &Path, name: &str, container: &Value) {
     let _ = fs::remove_file(marker);
 }
 
-/// Starts a container, honouring crash and never-ready scenarios.
+/// Starts a container, honouring start-failure, crash, and never-ready
+/// scenarios.
+///
+/// A `start_failures` match fails the invocation like a real engine refusing
+/// to start: the container record is left exactly as it was, so a caller can
+/// observe that it was never marked running.
 fn start_container(state: &Path, args: &[String], scenario: &Scenario) -> i32 {
     let Some(name) = last_positional(args) else {
         return fail("container name is required");
@@ -873,6 +1059,10 @@ fn start_container(state: &Path, args: &[String], scenario: &Scenario) -> i32 {
     let Some(mut container) = load_container(state, name) else {
         return fail(format!("no such container: {name}"));
     };
+
+    if scenario_matches(scenario, "start_failures", name, &container) {
+        return fail(format!("failed to start container {name}: start failed"));
+    }
 
     halt_holder(state, name, &container);
     container["holder_pid"] = Value::Null;

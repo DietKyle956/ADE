@@ -127,20 +127,45 @@ impl RuntimeHandle {
     }
 }
 
-/// Reports whether `<path> --version` exits successfully.
-async fn version_ok(path: &Path, config: &DetectionConfig) -> bool {
-    let args = vec!["--version".to_owned()];
-    matches!(
-        command::unchecked(
+/// Attempts a detection probe before giving up on a transient spawn failure.
+///
+/// A loaded host can fail to spawn a child with `EAGAIN` or a similar
+/// transient error; that says nothing about whether the runtime is usable, so
+/// an I/O failure is retried a small number of times. Nonzero exits and
+/// deadline failures are not retried: they are the probe's real answer.
+const PROBE_ATTEMPTS: usize = 3;
+
+/// Delay between retried detection probes.
+const PROBE_RETRY_DELAY: Duration = Duration::from_millis(25);
+
+/// Runs one detection probe, retrying transient spawn failures.
+async fn probe(path: &Path, args: &[String], config: &DetectionConfig) -> Option<command::Output> {
+    for attempt in 0..PROBE_ATTEMPTS {
+        match command::unchecked(
             "detect",
             path,
-            &args,
+            args,
             &config.extra_env,
             config.command_deadline,
         )
-        .await,
-        Ok(output) if output.exit_code == Some(0)
-    )
+        .await
+        {
+            Ok(output) => return Some(output),
+            Err(RuntimeError::Io { .. }) if attempt + 1 < PROBE_ATTEMPTS => {
+                tokio::time::sleep(PROBE_RETRY_DELAY).await;
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Reports whether `<path> --version` exits successfully.
+async fn version_ok(path: &Path, config: &DetectionConfig) -> bool {
+    let args = vec!["--version".to_owned()];
+    probe(path, &args, config)
+        .await
+        .is_some_and(|output| output.exit_code == Some(0))
 }
 
 /// Reports whether Podman describes itself as rootless.
@@ -150,16 +175,8 @@ async fn rootless_ok(path: &Path, config: &DetectionConfig) -> bool {
         "--format".to_owned(),
         ROOTLESS_FORMAT.to_owned(),
     ];
-    match command::unchecked(
-        "detect",
-        path,
-        &args,
-        &config.extra_env,
-        config.command_deadline,
-    )
-    .await
-    {
-        Ok(output) if output.exit_code == Some(0) => {
+    match probe(path, &args, config).await {
+        Some(output) if output.exit_code == Some(0) => {
             String::from_utf8_lossy(&output.stdout).trim() == "true"
         }
         _ => false,

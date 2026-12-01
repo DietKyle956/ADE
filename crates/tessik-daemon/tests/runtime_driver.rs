@@ -368,6 +368,91 @@ async fn network_and_volume_create_include_the_managed_label() {
     );
 }
 
+#[tokio::test]
+async fn create_volume_tolerates_an_existing_volume() {
+    let fake = FakeRuntime::new().expect("fake runtime should initialize");
+    let runtime = override_runtime(&fake).await;
+    let labels = Labels::new();
+
+    runtime
+        .create_volume("cache", &labels)
+        .await
+        .expect("volume create should succeed");
+    fake.scenario(json!({ "volume_create_conflicts": true }))
+        .expect("scenario should be written");
+
+    runtime
+        .create_volume("cache", &labels)
+        .await
+        .expect("an already existing volume is desired state, not a failure");
+
+    let document: serde_json::Value = serde_json::from_slice(
+        &fs::read(fake.state_dir().join("volumes.json")).expect("state document should exist"),
+    )
+    .expect("state document should be JSON");
+    assert_eq!(
+        document,
+        json!({"cache": {"labels": {MANAGED_LABEL: MANAGED_VALUE}}}),
+        "the existing cache volume should stay the only recorded volume"
+    );
+}
+
+#[tokio::test]
+async fn volume_exists_tracks_create_and_remove() {
+    let fake = FakeRuntime::new().expect("fake runtime should initialize");
+    let runtime = override_runtime(&fake).await;
+    let labels = Labels::new();
+
+    assert!(
+        !runtime
+            .volume_exists("cache")
+            .await
+            .expect("inspecting an absent volume is data, not an error"),
+        "a never-created volume should not exist"
+    );
+
+    runtime
+        .create_volume("cache", &labels)
+        .await
+        .expect("volume create should succeed");
+    assert!(
+        runtime
+            .volume_exists("cache")
+            .await
+            .expect("inspecting a created volume should succeed"),
+        "a created volume should exist"
+    );
+
+    runtime
+        .remove_volume("cache")
+        .await
+        .expect("volume remove should succeed");
+    assert!(
+        !runtime
+            .volume_exists("cache")
+            .await
+            .expect("inspecting a removed volume is data, not an error"),
+        "a removed volume should not exist"
+    );
+
+    assert_eq!(
+        trace(&fake),
+        vec![
+            argv(&["volume", "inspect", "cache"]),
+            argv(&[
+                "volume",
+                "create",
+                "--label",
+                "dev.tessik.managed=true",
+                "cache",
+            ]),
+            argv(&["volume", "inspect", "cache"]),
+            argv(&["volume", "rm", "cache"]),
+            argv(&["volume", "inspect", "cache"]),
+        ]
+    );
+}
+
 /// A minimal spec with the given published ports.
 fn simple_spec(name: &str, ports: Vec<u16>) -> ContainerSpec {
     ContainerSpec {
@@ -801,11 +886,17 @@ async fn runtime_handle_retries_after_a_failed_detection() {
         .expect("a later get should retry detection");
     assert_eq!(second.kind(), RuntimeKind::Podman);
 
+    // The retry invariant is the failed-then-successful pair above. The trace
+    // count is not exact: a transient child-spawn failure records no probe at
+    // all, so only the successful later probe is guaranteed to be observed.
     let versions = trace(&fake)
         .iter()
         .filter(|args| args.as_slice() == ["--version"])
         .count();
-    assert_eq!(versions, 2, "the failed probe should be retried once");
+    assert!(
+        versions >= 1,
+        "the successful retry should be observed at least once"
+    );
 }
 
 #[tokio::test]

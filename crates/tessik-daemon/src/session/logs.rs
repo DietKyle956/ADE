@@ -25,10 +25,14 @@ pub(crate) fn append_setup(dir: &Path, service: &str, stdout: &str, stderr: &str
     let _ = store(dir, service, &text);
 }
 
-/// Fetches a container's logs, persists them, and returns the captured log.
+/// Fetches a container's logs, persists what is new, and returns the log.
 ///
-/// The returned text is the persisted log, not just the runtime output: setup
-/// output appended earlier to the app Service's log is part of what the
+/// Container logs are cumulative across restarts, so `seen` carries how many
+/// bytes of the previous fetch were already persisted. Only the suffix beyond
+/// that offset is appended; without it a restarted Service would persist its
+/// whole log again on every capture. `seen` advances only after a successful
+/// fetch. The returned text is the persisted log, not just the runtime output:
+/// setup output appended earlier to the app Service's log is part of what the
 /// Service reports. A failed fetch still returns whatever was already
 /// persisted, so a silent app with setup output does not report an empty tail.
 pub(crate) async fn capture(
@@ -36,9 +40,24 @@ pub(crate) async fn capture(
     container: &str,
     dir: &Path,
     service: &str,
+    seen: &mut usize,
 ) -> String {
-    let runtime_log = runtime.logs(container).await.unwrap_or_default();
-    store(dir, service, &runtime_log).unwrap_or(runtime_log)
+    let Ok(runtime_log) = runtime.logs(container).await else {
+        return store(dir, service, "").unwrap_or_default();
+    };
+    let mut offset = (*seen).min(runtime_log.len());
+    while offset > 0 && !runtime_log.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    match store(dir, service, &runtime_log[offset..]) {
+        Ok(stored) => {
+            // Advance only after the new suffix is durable, so a failed write
+            // is retried by the next capture instead of being dropped.
+            *seen = runtime_log.len();
+            stored
+        }
+        Err(_) => runtime_log,
+    }
 }
 
 /// Returns the final [`LOG_TAIL_LIMIT`] bytes of `text`, marked when clipped.

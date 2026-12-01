@@ -196,25 +196,33 @@ It then performs these steps in order:
 
 1. Detect the container runtime. No usable runtime is `runtime_unavailable`.
 2. Create a private network for the Session, one labelled container per
-   declared Service, the Workspace mount, and one named volume per declared
-   cache directory.
+   declared Service, the Workspace mount, and the cache volumes for declared
+   cache directories. Cache volumes are workspace-scoped and keyed by setup
+   inputs, not by Session, and creating them is idempotent across Sessions.
 3. Start the app Service's container; it must be running before setup can
    execute.
 4. Run the Setup command in the app container, appending its output to the app
-   Service's captured log. A nonzero exit is `setup_failed`, and everything
-   the attempt created is removed.
+   Service's captured log. A nonzero exit is `setup_failed`: the attempt's
+   containers and the Session network are removed, while workspace cache
+   volumes are retained and no completion marker is recorded, so the next
+   Session reruns setup.
 5. Start the remaining Services in declaration order.
 6. TCP-probe each Service's readiness port until every Service is ready or the
    readiness deadline expires.
+7. Hand the Session to a background supervisor that polls every Service that
+   is not failed, restarts it when its container exits or its declared health
+   probe fails, and marks a Service that exhausts its restarts `failed`.
 
 The app container starts first because setup runs inside it; the remaining
 Services start in declaration order.
 
 The Workspace is bind-mounted read-write at `/workspace` on the app Service
-only. Each declared cache directory gets one named volume.
+only. Each declared cache directory is backed by one named cache volume.
 
 The readiness deadline defaults to 180 seconds and is overridden by
-`TESSIK_READINESS_TIMEOUT_MS`, in milliseconds.
+`TESSIK_READINESS_TIMEOUT_MS`, in milliseconds. The supervision interval and
+restart limits have their own overrides, documented under
+[Health supervision](#health-supervision).
 
 A Session that reaches ready returns `ok`; an expired deadline returns
 `degraded` with the Environment retained. Both carry this data shape:
@@ -231,15 +239,79 @@ A Session that reaches ready returns `ok`; an expired deadline returns
 - Service `role` is `app` or `backing`.
 - `endpoint` is a `http://127.0.0.1:<port>` URL when the Service published a
   port, and is omitted when it published none.
-- `restart_count` is always `0` in this build; supervision that restarts
-  Services has not landed.
-- `last_error` is present only when the Service recorded a failure.
+- `restart_count` is the number of supervisor restarts of the Service.
+- `last_error` is present only when the Service recorded a failure, and names
+  the last container exit or health probe failure.
 - `log_tail` carries the final 4096 bytes of the Service log, prefixed with
   `[truncated N bytes]` when earlier bytes were dropped.
 - `services` has one entry per declared Service, in declaration order.
 
 Per-Service full logs are kept in the data directory at
 `sessions/<session_id>/logs/<service>.log`.
+
+### Health supervision
+
+After readiness the daemon supervises the Session in the background, polling
+each Service that is not already failed once per health interval. At each poll
+it inspects the Service container and, for a ready Service that declares an HTTP
+health path, issues an HTTP GET and expects a 2xx or 3xx response.
+
+A detected container exit, or a failed health probe, triggers a restart with
+bounded backoff: the delay before the second, third, and fourth start is 1, 2,
+and 4 seconds. A restart below the threshold increments `restart_count`,
+refreshes the Service's published host ports and `endpoint`, returns the
+Service to `ready` once readiness passes, and updates the registry's Service
+statuses.
+
+The third restart within five minutes is the last one attempted: reaching the
+threshold marks the Service `failed`, records `last_error` and `log_tail`, and
+sets the Session `degraded`. Supervision of that Service stops, and a failed
+Service stays failed until the Session ends.
+
+Health is declared per Service, with the probe interval in seconds (default 5)
+and an optional HTTP path:
+
+```toml
+[services.app]
+health = { interval_seconds = 5, http_path = "/health" }
+```
+
+A Service with no `health` table, or with no `http_path`, is still watched for
+container exits at the health interval, and a healthy ready Service is never
+restarted. A Session that is `degraded` at create time keeps being supervised,
+so a slow Service can still become ready.
+
+Daemon-wide overrides are read once at startup. `TESSIK_HEALTH_INTERVAL_MS`
+(default 5000) sets the poll interval and, when present, overrides every
+Service's `health.interval_seconds`; `TESSIK_RESTART_THRESHOLD` (default 3) sets
+the restarts within the window that mark a Service failed; and
+`TESSIK_RESTART_WINDOW_MS` (default 300000) sets that window. The interval and
+the window are milliseconds; an unset, blank, non-numeric, or zero value falls
+back to its default.
+
+### Setup caching
+
+Setup results are cached per Workspace and reused across Sessions. The cache
+key is derived from the resolved (canonical) Workspace path, the app Service
+image, the Setup command and working directory, and the path and contents of
+every declared lockfile; a missing lockfile is itself a distinct state.
+Renaming a lockfile or changing its contents therefore produces a different
+key.
+
+The cache volumes are labelled `dev.tessik.workspace` and
+`dev.tessik.cache-key`, and they survive `session.end`. A later Session that
+resolves to the same key skips the Setup command, while a changed, newly
+present, or newly missing lockfile produces a different key and reruns setup.
+Volumes and completion markers for superseded keys are not garbage-collected
+in this build.
+
+Completion is recorded only after the Setup command exits zero, so a failed
+setup leaves no completion marker and the next Session reruns. Completion
+markers live under the daemon data directory, keyed by cache key. A completion
+marker whose cache volume is missing is discarded, and setup reruns. If that
+marker cannot be discarded, `session.create` fails with `provision_failed` at
+step `cache` rather than trusting it. On a rerun, setup output still lands in
+the app Service log exactly as before.
 
 ## session.end
 
@@ -249,11 +321,14 @@ Per-Service full logs are kept in the data directory at
 {"session_id":"7d4c3b2a-9f8e-4d6c-b5a4-132435465768"}
 ```
 
-`session_id` is required and is a UUID string. `session.end` removes the
-labelled containers, the Session network, and the Session volumes, keeps the
-captured logs, and answers `ok` with `state` ended. For an id this daemon never
-knew, the result omits `workspace` and `name`, and its `services` array is
-empty:
+`session_id` is required and is a UUID string. `session.end` stops the Session's
+supervisor, then removes the labelled containers and the Session network, keeps
+the captured logs, and answers `ok` with `state` ended. It never removes
+workspace cache volumes, which are workspace-scoped and outlive the Session.
+The result carries the latest Service statuses: a Service that was marked
+failed is still reported `failed`, and every other Service is reported
+`exited`. For an id this daemon never knew, the result omits `workspace` and
+`name`, and its `services` array is empty:
 
 ```json
 {"status":"ok","data":{"session_id":"7d4c3b2a-9f8e-4d6c-b5a4-132435465768","state":"ended","services":[]}}
@@ -272,7 +347,7 @@ Repeating the call, or ending an id this daemon does not know, also answers
 | `invalid_config` | `{"field":"<path>","detail":"<rule>"}` | The Workspace path or `tessik.toml` failed validation; no runtime command ran. |
 | `runtime_unavailable` | `{"candidates":["<name>"],"remedy":"<action>"}` or `{"detail":"<reason>"}` | No usable container runtime was found, or a runtime operation failed outside provisioning. |
 | `provision_failed` | `{"session_id":"<uuid>","step":"<operation>","service":"<name>","detail":"<reason>"}` | A Session resource could not be created; `service` is present when one Service was involved. |
-| `setup_failed` | `{"session_id":"<uuid>","exit_code":<integer>,"stderr_tail":"<text>"}` | The Setup command exited nonzero; everything the attempt created is removed. |
+| `setup_failed` | `{"session_id":"<uuid>","exit_code":<integer>,"stderr_tail":"<text>"}` | The Setup command exited nonzero; the attempt's containers and the Session network are removed, workspace cache volumes are retained, and no completion marker is recorded, so the next Session reruns setup. |
 
 `invalid_config`:
 

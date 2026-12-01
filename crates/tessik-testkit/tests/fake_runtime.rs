@@ -10,6 +10,7 @@
 //! stopped container really stops accepting connections.
 
 use std::fs;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -213,6 +214,25 @@ fn wait_for_closed(port: u16) {
             Err(_) => return,
         }
     }
+}
+
+/// Sends one HTTP request to the holder on `port` and returns its raw reply.
+///
+/// The holder closes the connection after answering, so reading to EOF yields
+/// the complete response, status line and body included.
+fn http_get(port: u16) -> String {
+    let mut stream = wait_for_port(port);
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("read timeout should be accepted");
+    stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .expect("request should be written");
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .expect("response should be readable");
+    response
 }
 
 #[test]
@@ -438,14 +458,72 @@ fn volume_create_rm_and_missing_follow_the_network_pattern() {
         json!({"ade-vol": {"labels": {"k": "v"}}})
     );
 
-    let duplicate = harness.run(&["volume", "create", "ade-vol"]);
-    failure(&duplicate, 125, "Error: volume ade-vol already exists");
+    let duplicate = harness.run(&["volume", "create", "--label", "k=w", "ade-vol"]);
+    assert_eq!(
+        success(&duplicate).trim(),
+        "ade-vol",
+        "a duplicate create should print the existing name"
+    );
+    assert_eq!(
+        harness.volumes(),
+        json!({"ade-vol": {"labels": {"k": "v"}}}),
+        "a duplicate create should keep the original record"
+    );
 
     success(&harness.run(&["volume", "rm", "ade-vol"]));
     assert_eq!(harness.volumes(), json!({}));
 
     let missing = harness.run(&["volume", "rm", "ade-vol"]);
     failure(&missing, 125, "Error: no such volume: ade-vol");
+}
+
+#[test]
+fn volume_create_conflict_scenario_matches_podman() {
+    let harness = Harness::new();
+
+    success(&harness.run(&["volume", "create", "--label", "k=v", "ade-vol"]));
+    harness.scenario(json!({ "volume_create_conflicts": true }));
+
+    let conflict = harness.run(&["volume", "create", "--label", "k=w", "ade-vol"]);
+    failure(
+        &conflict,
+        125,
+        "Error: volume with name ade-vol already exists: volume already exists",
+    );
+    assert_eq!(
+        harness.volumes(),
+        json!({"ade-vol": {"labels": {"k": "v"}}}),
+        "a conflicting create should keep the original record"
+    );
+}
+
+#[test]
+fn volume_inspect_prints_stored_labels_and_reports_missing_volumes() {
+    let harness = Harness::new();
+    success(&harness.run(&[
+        "volume",
+        "create",
+        "--label",
+        "dev.tessik.project=ade",
+        "--label",
+        "note=a b;c",
+        "ade-vol",
+    ]));
+
+    let inspected: Value =
+        serde_json::from_str(&success(&harness.run(&["volume", "inspect", "ade-vol"])))
+            .expect("volume inspect should be JSON");
+    assert_eq!(
+        inspected,
+        json!([{
+            "Name": "ade-vol",
+            "Driver": "local",
+            "Labels": {"dev.tessik.project": "ade", "note": "a b;c"}
+        }])
+    );
+
+    let missing = harness.run(&["volume", "inspect", "ghost-vol"]);
+    failure(&missing, 125, "Error: no such volume: ghost-vol");
 }
 
 #[test]
@@ -569,6 +647,49 @@ fn start_binds_declared_ports_and_stop_closes_them() {
     let inspect: Value = serde_json::from_str(&success(&harness.run(&["inspect", "web"])))
         .expect("inspect should be JSON");
     assert_eq!(inspect[0]["NetworkSettings"]["Ports"], json!({}));
+}
+
+#[test]
+fn held_ports_answer_http_and_the_scenario_can_fail_them() {
+    let harness = Harness::new();
+    success(&harness.run(&[
+        "create",
+        "--name",
+        "web",
+        "-p",
+        "127.0.0.1::3000",
+        "node:20",
+    ]));
+    success(&harness.run(&["start", "web"]));
+    let port = harness.host_port("web", 3000);
+    let traced = harness.invocations();
+
+    let healthy = http_get(port);
+    assert!(
+        healthy.starts_with("HTTP/1.1 200 "),
+        "unexpected status line: {healthy:?}"
+    );
+    assert!(
+        healthy.ends_with("\r\n\r\nok"),
+        "unexpected body: {healthy:?}"
+    );
+
+    harness.scenario(json!({"http_status": {"web": 503}}));
+    let failing = http_get(port);
+    assert!(
+        failing.starts_with("HTTP/1.1 503 "),
+        "the scenario status should replace the default: {failing:?}"
+    );
+    assert!(
+        failing.ends_with("\r\n\r\nunhealthy"),
+        "unexpected failure body: {failing:?}"
+    );
+
+    assert_eq!(
+        harness.invocations(),
+        traced,
+        "serving HTTP must not add trace entries"
+    );
 }
 
 #[test]
@@ -935,6 +1056,40 @@ fn crash_on_start_matches_the_service_label_too() {
     assert_eq!(crashed["status"], json!("exited"));
     assert_eq!(crashed["exit_code"], json!(1));
     assert_eq!(crashed["logs"], json!(["fake runtime: simulated crash"]));
+}
+
+#[test]
+fn start_failures_scenario_fails_the_start_without_running_the_container() {
+    let harness = Harness::new();
+    harness.scenario(json!({"start_failures": ["web"]}));
+    success(&harness.run(&[
+        "create",
+        "--name",
+        "web",
+        "-p",
+        "127.0.0.1::3000",
+        "node:20",
+    ]));
+
+    failure(
+        &harness.run(&["start", "web"]),
+        125,
+        "Error: failed to start container web: start failed",
+    );
+
+    let untouched = harness.container("web");
+    assert_eq!(
+        untouched["status"],
+        json!("created"),
+        "a failed start must leave the container unstarted"
+    );
+    assert_eq!(untouched["exit_code"], json!(null));
+    assert_eq!(untouched["holder_pid"], json!(null));
+    assert_eq!(untouched["ports"][0]["host"], json!(null));
+    let inspect: Value = serde_json::from_str(&success(&harness.run(&["inspect", "web"])))
+        .expect("inspect should be JSON");
+    assert_eq!(inspect[0]["State"]["Status"], json!("created"));
+    assert_eq!(inspect[0]["NetworkSettings"]["Ports"], json!({}));
 }
 
 #[test]

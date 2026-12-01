@@ -25,6 +25,13 @@ pub const DEFAULT_COMMAND_DEADLINE: Duration = Duration::from_secs(30);
 /// Extra time a stop gets beyond its container shutdown timeout.
 const STOP_GRACE: Duration = Duration::from_secs(5);
 
+/// Deadline for an image pull.
+///
+/// A cold pull downloads and unpacks a whole image, which routinely exceeds
+/// the short deadline used for control commands; a fixed small deadline turns
+/// a slow network into a failed Session.
+const PULL_DEADLINE: Duration = Duration::from_secs(600);
+
 /// The engine flavour a [`Runtime`] drives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeKind {
@@ -155,9 +162,14 @@ impl Runtime {
     }
 
     /// Pulls `image` into the runtime's image store.
+    ///
+    /// A cold pull may take minutes, so it gets [`PULL_DEADLINE`] rather than
+    /// the short deadline used for control commands.
     pub async fn pull(&self, image: &str) -> Result<(), RuntimeError> {
         let args = vec!["pull".to_owned(), image.to_owned()];
-        self.checked("pull", &args).await.map(|_| ())
+        command::checked("pull", &self.binary, &args, &self.extra_env, PULL_DEADLINE)
+            .await
+            .map(|_| ())
     }
 
     /// Creates a labeled runtime network.
@@ -174,18 +186,69 @@ impl Runtime {
         self.remove("network remove", &args).await
     }
 
-    /// Creates a labeled runtime volume.
+    /// Creates a labeled runtime volume, tolerating one that already exists.
+    ///
+    /// A setup cache reuses the same workspace-scoped volume across sessions,
+    /// so creating a present volume is desired state. Docker reports that as
+    /// success while Podman exits 125 with an `already exists` error, so both
+    /// outcomes yield `Ok(())`.
     pub async fn create_volume(&self, name: &str, labels: &Labels) -> Result<(), RuntimeError> {
+        const OPERATION: &str = "volume create";
         let mut args = vec!["volume".to_owned(), "create".to_owned()];
         push_labels(&mut args, labels);
         args.push(name.to_owned());
-        self.checked("volume create", &args).await.map(|_| ())
+        let output = command::unchecked(
+            OPERATION,
+            &self.binary,
+            &args,
+            &self.extra_env,
+            self.command_deadline,
+        )
+        .await?;
+        if output.exit_code == Some(0) || is_already_present(&output.stderr) {
+            Ok(())
+        } else {
+            Err(RuntimeError::command(
+                OPERATION,
+                output.exit_code,
+                &output.stderr,
+            ))
+        }
     }
 
     /// Removes a runtime volume, tolerating one that is already gone.
     pub async fn remove_volume(&self, name: &str) -> Result<(), RuntimeError> {
         let args = vec!["volume".to_owned(), "rm".to_owned(), name.to_owned()];
         self.remove("volume remove", &args).await
+    }
+
+    /// Reports whether a named volume exists.
+    ///
+    /// An absent volume is data, not a failure: a nonzero exit whose stderr
+    /// reports the volume missing yields `false`, while any other nonzero exit
+    /// stays a command error.
+    pub async fn volume_exists(&self, name: &str) -> Result<bool, RuntimeError> {
+        const OPERATION: &str = "volume inspect";
+        let args = vec!["volume".to_owned(), "inspect".to_owned(), name.to_owned()];
+        let output = command::unchecked(
+            OPERATION,
+            &self.binary,
+            &args,
+            &self.extra_env,
+            self.command_deadline,
+        )
+        .await?;
+        if output.exit_code == Some(0) {
+            Ok(true)
+        } else if is_missing(&output.stderr) {
+            Ok(false)
+        } else {
+            Err(RuntimeError::command(
+                OPERATION,
+                output.exit_code,
+                &output.stderr,
+            ))
+        }
     }
 
     /// Creates one container from `spec`.
@@ -430,4 +493,16 @@ fn parse_container_state(stdout: &[u8]) -> Result<ContainerState, RuntimeError> 
 fn is_missing(stderr: &[u8]) -> bool {
     let stderr = String::from_utf8_lossy(stderr).to_ascii_lowercase();
     stderr.contains("no such") || stderr.contains("not found")
+}
+
+/// Whether runtime stderr reports the resource already exists.
+///
+/// Docker's `volume create` is idempotent and exits 0 for a duplicate name,
+/// but Podman is not: it exits 125 with `Error: volume with name <name>
+/// already exists: volume already exists`. A create that finds its target
+/// present has reached the desired state either way, so the message decides
+/// between success and a real command failure.
+fn is_already_present(stderr: &[u8]) -> bool {
+    let stderr = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    stderr.contains("already exists")
 }
