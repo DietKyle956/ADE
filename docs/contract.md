@@ -6,9 +6,9 @@ transport, the result envelope, the version handshake, method routing, the Tool
 catalog, and the two error channels.
 
 The daemon recognizes sixteen method names. `contract.version`, `tools.list`,
-and `tools.call` have handlers in this build. The other thirteen known methods
-return a `not_implemented` error envelope. A method name outside the sixteen is
-an `unknown_method` protocol error.
+`tools.call`, `session.create`, and `session.end` have handlers in this build.
+The other eleven known methods return a `not_implemented` error envelope. A
+method name outside the sixteen is an `unknown_method` protocol error.
 
 ## Transport and framing
 
@@ -108,8 +108,12 @@ A compatible handshake returns this envelope in `result` and unlocks the
 connection:
 
 ```json
-{"status":"ok","data":{"semver":"0.1.0","protocol_major":1,"min_client_major":1,"capabilities":[]}}
+{"status":"ok","data":{"semver":"0.1.0","protocol_major":1,"min_client_major":1,"capabilities":["environment"]}}
 ```
+
+`capabilities` lists the optional Contract features the daemon advertises. This
+build advertises `environment`: a daemon advertising it can provision
+Environments through `session.create` and `session.end`.
 
 An incompatible handshake returns a JSON-RPC error, not an envelope, with code
 `-32002` and this data object:
@@ -144,10 +148,10 @@ unnegotiated connection it returns the `version_mismatch` protocol error.
 | --- | --- | --- |
 | `contract.version` | handshake and version query | `ok` envelope |
 | `tools.list` | Tool catalog | `ok` envelope; needs no Session |
-| `tools.call` | Tool invocation | domain error envelope; malformed params are `invalid_params` |
-| `session.create` | session lifecycle | `not_implemented` |
+| `tools.call` | Tool invocation | result envelope; malformed params are `invalid_params` |
+| `session.create` | session lifecycle | `ok` or `degraded` envelope; Session error codes |
 | `session.get` | session lifecycle | `not_implemented` |
-| `session.end` | session lifecycle | `not_implemented` |
+| `session.end` | session lifecycle | `ok` envelope; Session error codes |
 | `artifact.get` | artifacts | `not_implemented` |
 | `history.sessions` | history | `not_implemented` |
 | `history.events` | history | `not_implemented` |
@@ -159,12 +163,127 @@ unnegotiated connection it returns the `version_mismatch` protocol error.
 | `policy.revoke` | policy | `not_implemented` |
 | `gc` | maintenance | `not_implemented` |
 
-The thirteen `not_implemented` methods are routed but do not interpret their
+The eleven `not_implemented` methods are routed but do not interpret their
 params, because their Feature has not landed. Each returns a domain error
 envelope such as:
 
 ```json
 {"status":"error","error":{"code":"not_implemented","message":"method snapshot.list is not implemented in this build"}}
+```
+
+## session.create
+
+`session.create` provisions an Environment for a Workspace and returns the
+Session. Params:
+
+```json
+{"workspace":"/home/dev/app","name":"checkout-flow"}
+```
+
+- `workspace` is required. It is the absolute path of the Workspace directory
+  that holds `tessik.toml`. A missing or relative path is `invalid_config`.
+- `name` is an optional label carried on the Session result.
+
+`session.create` validates before it touches the container runtime. A missing
+or relative `workspace`, an unreadable `tessik.toml`, or any configuration
+rule failure is `invalid_config`, and no runtime command runs.
+
+It then performs these steps in order:
+
+1. Detect the container runtime. No usable runtime is `runtime_unavailable`.
+2. Create a private network for the Session, one labelled container per
+   declared Service, the Workspace mount, and one named volume per declared
+   cache directory.
+3. Run the Setup command in the app container. A nonzero exit is
+   `setup_failed`, and everything the attempt created is removed.
+4. Start the Services in declaration order and TCP-probe each Service's
+   readiness port until every Service is ready or the readiness deadline
+   expires.
+
+The Workspace is bind-mounted read-write at `/workspace` on the app Service
+only. Each declared cache directory gets one named volume. Setup output is
+appended to the app Service's captured log.
+
+The readiness deadline defaults to 180 seconds and is overridden by
+`TESSIK_READINESS_TIMEOUT_MS`, in milliseconds.
+
+A Session that reaches ready returns `ok`; an expired deadline returns
+`degraded` with the Environment retained. Both carry this data shape:
+
+```json
+{"status":"ok","data":{"session_id":"7d4c3b2a-9f8e-4d6c-b5a4-132435465768","workspace":"/home/dev/app","name":"checkout-flow","state":"ready","services":[{"name":"app","role":"app","state":"ready","endpoint":"http://127.0.0.1:32768","restart_count":0,"log_tail":"ready in 412 ms\n"}]}}
+```
+
+- `state` is `ready` or `degraded` in a `session.create` result, and `ended` in
+  a `session.end` result.
+- Service `state` is `starting`, `ready`, `failed`, or `exited`.
+- Service `role` is `app` or `backing`.
+- `endpoint` is a `http://127.0.0.1:<port>` URL when the Service published a
+  port, and is omitted when it published none.
+- `restart_count` is the number of times the supervisor restarted the Service.
+- `last_error` is present only when the Service recorded a failure.
+- `log_tail` carries the final 4096 bytes of the Service log, prefixed with
+  `[truncated N bytes]` when earlier bytes were dropped.
+- `services` has one entry per declared Service, in declaration order.
+
+Per-Service full logs are kept in the data directory at
+`sessions/<session_id>/logs/<service>.log`.
+
+## session.end
+
+`session.end` releases one Session. Params:
+
+```json
+{"session_id":"7d4c3b2a-9f8e-4d6c-b5a4-132435465768"}
+```
+
+`session_id` is required and is a UUID string. `session.end` removes the
+labelled containers, the Session network, and the Session volumes, keeps the
+captured logs, and answers `ok` with `state` ended. For an id this daemon never
+knew, the result omits `workspace` and `name`, and its `services` array is
+empty:
+
+```json
+{"status":"ok","data":{"session_id":"7d4c3b2a-9f8e-4d6c-b5a4-132435465768","state":"ended","services":[]}}
+```
+
+Repeating the call, or ending an id this daemon does not know, also answers
+`ok` with `state` ended.
+
+## Session errors
+
+`session.create` and `session.end` answer these domain error codes. The
+`message` strings are illustrative.
+
+| Stable code | `data` | Meaning |
+| --- | --- | --- |
+| `invalid_config` | `{"field":"<path>","detail":"<rule>"}` | The Workspace path or `tessik.toml` failed validation; no runtime command ran. |
+| `runtime_unavailable` | `{"candidates":["<name>"],"remedy":"<action>"}` or `{"detail":"<reason>"}` | No usable container runtime was found, or a runtime operation failed outside provisioning. |
+| `provision_failed` | `{"session_id":"<uuid>","step":"<operation>","service":"<name>","detail":"<reason>"}` | A Session resource could not be created; `service` is present when one Service was involved. |
+| `setup_failed` | `{"session_id":"<uuid>","exit_code":<integer>,"stderr_tail":"<text>"}` | The Setup command exited nonzero; everything the attempt created is removed. |
+
+`invalid_config`:
+
+```json
+{"status":"error","error":{"code":"invalid_config","message":"invalid workspace config at `workspace`: workspace path must be absolute","data":{"field":"workspace","detail":"workspace path must be absolute"}}}
+```
+
+`runtime_unavailable` with a detection failure:
+
+```json
+{"status":"error","error":{"code":"runtime_unavailable","message":"no usable container runtime found","data":{"candidates":["podman","docker"],"remedy":"install podman or docker and put it on PATH"}}}
+```
+
+`provision_failed`:
+
+```json
+{"status":"error","error":{"code":"provision_failed","message":"failed to create service container","data":{"session_id":"7d4c3b2a-9f8e-4d6c-b5a4-132435465768","step":"create_container","service":"db","detail":"image pull failed"}}}
+```
+
+`setup_failed`:
+
+```json
+{"status":"error","error":{"code":"setup_failed","message":"setup exited with status 127","data":{"session_id":"7d4c3b2a-9f8e-4d6c-b5a4-132435465768","exit_code":127,"stderr_tail":"sh: 1: pnpm: not found"}}}
 ```
 
 ## Tool catalog
@@ -176,7 +295,7 @@ stable order below.
 
 | Tool | Description | Required arguments |
 | --- | --- | --- |
-| `session_create` | Create a new browser session and return its identifier. | none |
+| `session_create` | Provision an Environment for a Workspace and return the ready Session. | `workspace` |
 | `session_end` | End a session and release its resources. | `session_id` |
 | `session_get` | Read the current state of a session. | `session_id` |
 | `navigate` | Navigate the session to a URL. | `url` |
@@ -191,10 +310,10 @@ stable order below.
 | `service_restart` | Restart a named session service. | `service` |
 
 An empty required list means the Tool accepts no arguments; `arguments` is
-still required by `tools.call` and is then `{}`. `session_create` and
-`snapshot` also accept an optional `name` string, and `exec` accepts an
-optional `args` array of strings. Every schema sets `"additionalProperties":
-false`.
+still required by `tools.call` and is then `{}`. `session_create` requires an
+absolute `workspace` path and accepts an optional `name` string; `snapshot`
+accepts an optional `name` string; and `exec` accepts an optional `args` array
+of strings. Every schema sets `"additionalProperties": false`.
 
 One catalog entry on the wire:
 
@@ -216,7 +335,7 @@ negotiated connection, one line each:
 
 ```json
 {"jsonrpc":"2.0","id":6,"method":"tools.list","params":{}}
-{"jsonrpc":"2.0","id":6,"result":{"status":"ok","data":{"tools":[{"name":"session_create","description":"Create a new browser session and return its identifier.","input_schema":{"type":"object","properties":{"name":{"type":"string","description":"Optional session label."}},"required":[],"additionalProperties":false}},{"name":"session_end","description":"End a session and release its resources.","input_schema":{"type":"object","properties":{"session_id":{"type":"string","format":"uuid"}},"required":["session_id"],"additionalProperties":false}},{"name":"session_get","description":"Read the current state of a session.","input_schema":{"type":"object","properties":{"session_id":{"type":"string","format":"uuid"}},"required":["session_id"],"additionalProperties":false}},{"name":"navigate","description":"Navigate the session to a URL.","input_schema":{"type":"object","properties":{"url":{"type":"string","format":"uri"}},"required":["url"],"additionalProperties":false}},{"name":"click","description":"Click the element identified by a stable accessibility ref from a snapshot.","input_schema":{"type":"object","properties":{"ref":{"type":"string","description":"Stable accessibility ref from a snapshot."}},"required":["ref"],"additionalProperties":false}},{"name":"type","description":"Type text into the element identified by a stable accessibility ref from a snapshot.","input_schema":{"type":"object","properties":{"ref":{"type":"string","description":"Stable accessibility ref from a snapshot."},"text":{"type":"string","description":"Text to type."}},"required":["ref","text"],"additionalProperties":false}},{"name":"press","description":"Press a single key or key combination.","input_schema":{"type":"object","properties":{"key":{"type":"string","description":"Key name, e.g. Enter."}},"required":["key"],"additionalProperties":false}},{"name":"wait","description":"Wait until the element with a stable accessibility ref reaches the expected state.","input_schema":{"type":"object","properties":{"ref":{"type":"string","description":"Stable accessibility ref from a snapshot."},"state":{"type":"string","description":"Expected state, e.g. visible."}},"required":["ref","state"],"additionalProperties":false}},{"name":"snapshot","description":"Capture a snapshot of the current page state.","input_schema":{"type":"object","properties":{"name":{"type":"string","description":"Optional snapshot label."}},"required":[],"additionalProperties":false}},{"name":"report","description":"Return the accumulated Evidence Bundle and create a Checkpoint.","input_schema":{"type":"object","properties":{},"required":[],"additionalProperties":false}},{"name":"artifact_get","description":"Fetch an artifact by identifier.","input_schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}},{"name":"exec","description":"Run a command in the session environment.","input_schema":{"type":"object","properties":{"command":{"type":"string"},"args":{"type":"array","items":{"type":"string"}}},"required":["command"],"additionalProperties":false}},{"name":"service_restart","description":"Restart a named session service.","input_schema":{"type":"object","properties":{"service":{"type":"string"}},"required":["service"],"additionalProperties":false}}]}}}
+{"jsonrpc":"2.0","id":6,"result":{"status":"ok","data":{"tools":[{"name":"session_create","description":"Provision an Environment for a Workspace and return the ready Session.","input_schema":{"type":"object","properties":{"workspace":{"type":"string","description":"Absolute Workspace path."},"name":{"type":"string","description":"Optional session label."}},"required":["workspace"],"additionalProperties":false}},{"name":"session_end","description":"End a session and release its resources.","input_schema":{"type":"object","properties":{"session_id":{"type":"string","format":"uuid"}},"required":["session_id"],"additionalProperties":false}},{"name":"session_get","description":"Read the current state of a session.","input_schema":{"type":"object","properties":{"session_id":{"type":"string","format":"uuid"}},"required":["session_id"],"additionalProperties":false}},{"name":"navigate","description":"Navigate the session to a URL.","input_schema":{"type":"object","properties":{"url":{"type":"string","format":"uri"}},"required":["url"],"additionalProperties":false}},{"name":"click","description":"Click the element identified by a stable accessibility ref from a snapshot.","input_schema":{"type":"object","properties":{"ref":{"type":"string","description":"Stable accessibility ref from a snapshot."}},"required":["ref"],"additionalProperties":false}},{"name":"type","description":"Type text into the element identified by a stable accessibility ref from a snapshot.","input_schema":{"type":"object","properties":{"ref":{"type":"string","description":"Stable accessibility ref from a snapshot."},"text":{"type":"string","description":"Text to type."}},"required":["ref","text"],"additionalProperties":false}},{"name":"press","description":"Press a single key or key combination.","input_schema":{"type":"object","properties":{"key":{"type":"string","description":"Key name, e.g. Enter."}},"required":["key"],"additionalProperties":false}},{"name":"wait","description":"Wait until the element with a stable accessibility ref reaches the expected state.","input_schema":{"type":"object","properties":{"ref":{"type":"string","description":"Stable accessibility ref from a snapshot."},"state":{"type":"string","description":"Expected state, e.g. visible."}},"required":["ref","state"],"additionalProperties":false}},{"name":"snapshot","description":"Capture a snapshot of the current page state.","input_schema":{"type":"object","properties":{"name":{"type":"string","description":"Optional snapshot label."}},"required":[],"additionalProperties":false}},{"name":"report","description":"Return the accumulated Evidence Bundle and create a Checkpoint.","input_schema":{"type":"object","properties":{},"required":[],"additionalProperties":false}},{"name":"artifact_get","description":"Fetch an artifact by identifier.","input_schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}},{"name":"exec","description":"Run a command in the session environment.","input_schema":{"type":"object","properties":{"command":{"type":"string"},"args":{"type":"array","items":{"type":"string"}}},"required":["command"],"additionalProperties":false}},{"name":"service_restart","description":"Restart a named session service.","input_schema":{"type":"object","properties":{"service":{"type":"string"}},"required":["service"],"additionalProperties":false}}]}}}
 ```
 
 ## tools.call
@@ -235,7 +354,8 @@ Validation runs in this order, and the first failure wins:
 params shape (invalid_params protocol error)
   -> unknown Tool (unknown_tool domain error, before any Session lookup)
   -> Session-id rule (invalid_params protocol error)
-  -> unknown Session (unknown_session domain error)
+  -> session_create and session_end (handled)
+  -> unknown Session for every other Tool (unknown_session domain error)
   -> known Tool whose Feature has not landed (not_implemented domain error)
 ```
 
@@ -249,11 +369,13 @@ params shape (invalid_params protocol error)
 - Session-id rule: `session_create` must omit `session_id`; every other Tool
   must include one. A missing or unexpected `session_id` fails with
   `invalid_params`.
-- Unknown Session: every Session id is unknown in this build. A valid UUID for
-  any Tool other than `session_create` returns `unknown_session`.
-- Known Tool whose Feature has not landed: only `session_create` reaches this
-  step in this build, because every other Tool is rejected earlier at the
-  unknown-Session step. It returns `not_implemented`.
+- Handled Tools: `session_create` takes `workspace` and optional `name` from
+  `arguments` and runs the `session.create` handler. `session_end` runs the
+  `session.end` handler. Both answer the Session envelope.
+- Unknown Session: every other Tool requires a Session this daemon owns. A
+  valid UUID that no daemon owns returns `unknown_session`.
+- Known Tool whose Feature has not landed: once the Session exists, every
+  remaining Session-taking Tool returns `not_implemented`.
 
 Examples on a negotiated connection. An unknown Tool is named back in the
 error data:
@@ -270,19 +392,27 @@ A known Tool with a Session id that no daemon owns:
 {"jsonrpc":"2.0","id":8,"result":{"status":"error","error":{"code":"unknown_session","message":"unknown session: 2f5b7d9e-1c3a-4c5e-8f00-123456789abc","data":{"session_id":"2f5b7d9e-1c3a-4c5e-8f00-123456789abc"}}}}
 ```
 
-`session_create` takes no Session and is not implemented yet:
+`session_create` takes no Session id and provisions from its arguments:
 
 ```json
-{"jsonrpc":"2.0","id":9,"method":"tools.call","params":{"name":"session_create","arguments":{}}}
-{"jsonrpc":"2.0","id":9,"result":{"status":"error","error":{"code":"not_implemented","message":"tool session_create is not implemented in this build"}}}
+{"jsonrpc":"2.0","id":9,"method":"tools.call","params":{"name":"session_create","arguments":{"workspace":"/home/dev/app","name":"checkout-flow"}}}
+{"jsonrpc":"2.0","id":9,"result":{"status":"ok","data":{"session_id":"7d4c3b2a-9f8e-4d6c-b5a4-132435465768","workspace":"/home/dev/app","name":"checkout-flow","state":"ready","services":[{"name":"app","role":"app","state":"ready","endpoint":"http://127.0.0.1:32768","restart_count":0,"log_tail":"ready in 412 ms\n"}]}}}
+```
+
+`session_end` routes to the `session.end` handler, which answers `ok` even for
+an id this daemon does not know:
+
+```json
+{"jsonrpc":"2.0","id":10,"method":"tools.call","params":{"name":"session_end","arguments":{"session_id":"0b1a2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"},"session_id":"0b1a2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"}}
+{"jsonrpc":"2.0","id":10,"result":{"status":"ok","data":{"session_id":"0b1a2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d","state":"ended","services":[]}}}
 ```
 
 A Session-taking Tool without `session_id` fails on the protocol channel, not
 with an envelope:
 
 ```json
-{"jsonrpc":"2.0","id":10,"method":"tools.call","params":{"name":"navigate","arguments":{"url":"https://example.test"}}}
-{"jsonrpc":"2.0","id":10,"error":{"code":-32602,"message":"tool navigate requires a session_id","data":{"code":"invalid_params"}}}
+{"jsonrpc":"2.0","id":11,"method":"tools.call","params":{"name":"navigate","arguments":{"url":"https://example.test"}}}
+{"jsonrpc":"2.0","id":11,"error":{"code":-32602,"message":"tool navigate requires a session_id","data":{"code":"invalid_params"}}}
 ```
 
 The `message` strings are illustrative. The `code` values and the `data` shapes
@@ -314,19 +444,20 @@ as a request, both malformed JSON and valid JSON that is not a request produce
 ### Domain errors
 
 Domain failures use the `error` envelope in `result`. They are never delivered
-on the protocol error channel. Three stable codes are defined and emitted in
-this build:
+on the protocol error channel. Seven stable codes are defined and emitted in
+this build: the four Session codes in [Session errors](#session-errors) and
+these three:
 
 | Stable code | `data` | Meaning |
 | --- | --- | --- |
-| `not_implemented` | none | The method or Tool is known, but its Feature has not landed. Returned by the thirteen unimplemented methods and by `tools.call` for a known Tool with no Session (`session_create` in this build). |
+| `not_implemented` | none | The method or Tool is known, but its Feature has not landed. Returned by the eleven unimplemented methods and by `tools.call` for a remaining Session-taking Tool once the Session exists. |
 | `unknown_tool` | `{"tool":"<name>"}` | `tools.call` named a Tool that is not in the catalog. |
-| `unknown_session` | `{"session_id":"<uuid>"}` | `tools.call` named a Session that does not exist; every Session id is unknown in this build. |
+| `unknown_session` | `{"session_id":"<uuid>"}` | `tools.call` named a Session that no daemon owns. |
 
 The `not_implemented` envelope for a method carries no `data`, for example:
 
 ```json
-{"status":"error","error":{"code":"not_implemented","message":"method session.create is not implemented in this build"}}
+{"status":"error","error":{"code":"not_implemented","message":"method snapshot.list is not implemented in this build"}}
 ```
 
 ## Wire examples
@@ -335,7 +466,7 @@ Handshake request and compatible response, one line each:
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"contract.version","params":{"client_protocol_major":1}}
-{"jsonrpc":"2.0","id":1,"result":{"status":"ok","data":{"semver":"0.1.0","protocol_major":1,"min_client_major":1,"capabilities":[]}}}
+{"jsonrpc":"2.0","id":1,"result":{"status":"ok","data":{"semver":"0.1.0","protocol_major":1,"min_client_major":1,"capabilities":["environment"]}}}
 ```
 
 Incompatible handshake, one line each:
@@ -348,15 +479,15 @@ Incompatible handshake, one line each:
 A known method on an unnegotiated connection is refused:
 
 ```json
-{"jsonrpc":"2.0","id":2,"method":"session.create","params":{}}
+{"jsonrpc":"2.0","id":2,"method":"session.create","params":{"workspace":"/home/dev/app"}}
 {"jsonrpc":"2.0","id":2,"error":{"code":-32002,"message":"contract.version must be negotiated first","data":{"code":"version_mismatch","semver":"0.1.0","protocol_major":1,"min_client_major":1}}}
 ```
 
-The same method after negotiation returns the result envelope:
+A known method with no handler after negotiation returns the result envelope:
 
 ```json
-{"jsonrpc":"2.0","id":3,"method":"session.create","params":{}}
-{"jsonrpc":"2.0","id":3,"result":{"status":"error","error":{"code":"not_implemented","message":"method session.create is not implemented in this build"}}}
+{"jsonrpc":"2.0","id":3,"method":"session.get","params":{}}
+{"jsonrpc":"2.0","id":3,"result":{"status":"error","error":{"code":"not_implemented","message":"method session.get is not implemented in this build"}}}
 ```
 
 Two requests pipelined on one negotiated connection, with the responses
@@ -434,7 +565,7 @@ close(self)
   semver as `semver`.
 - Additive changes bump the minor version.
 - Breaking changes bump the protocol major and ship a migration note.
-- Capabilities are added additively. `capabilities` is empty in this build.
+- Capabilities are added additively. This build advertises `environment`.
 
 ## Daemon lifecycle
 

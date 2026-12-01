@@ -19,6 +19,15 @@ pub const UNKNOWN_SESSION: &str = "unknown_session";
 /// Stable tool error code for a Session whose Workspace config is invalid.
 pub const INVALID_CONFIG: &str = "invalid_config";
 
+/// Stable tool error code for a Session whose container runtime is unusable.
+pub const RUNTIME_UNAVAILABLE: &str = "runtime_unavailable";
+
+/// Stable tool error code for a Session whose Environment could not be built.
+pub const PROVISION_FAILED: &str = "provision_failed";
+
+/// Stable tool error code for a Session whose setup command failed.
+pub const SETUP_FAILED: &str = "setup_failed";
+
 /// A domain failure carried by the `error` envelope.
 ///
 /// The code is a stable string rather than an enum so a client built against

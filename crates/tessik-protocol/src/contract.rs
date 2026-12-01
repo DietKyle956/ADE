@@ -18,6 +18,13 @@ pub struct ContractVersion {
     pub capabilities: Vec<String>,
 }
 
+/// Capability name advertised when the daemon can provision Environments.
+///
+/// A client that sees `environment` may call `session.create` and
+/// `session.end`; without it, every Session lifecycle method answers
+/// `not_implemented`.
+pub const ENVIRONMENT_CAPABILITY: &str = "environment";
+
 impl ContractVersion {
     /// The version of the contract compiled into this build.
     pub fn current() -> Self {
@@ -25,7 +32,7 @@ impl ContractVersion {
             semver: CONTRACT_SEMVER.to_owned(),
             protocol_major: PROTOCOL_MAJOR,
             min_client_major: MIN_CLIENT_MAJOR,
-            capabilities: Vec::new(),
+            capabilities: vec![ENVIRONMENT_CAPABILITY.to_owned()],
         }
     }
 
