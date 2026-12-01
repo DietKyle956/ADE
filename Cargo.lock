@@ -697,6 +697,7 @@ dependencies = [
  "serde_path_to_error",
  "tempfile",
  "tessik-protocol",
+ "tessik-testkit",
  "thiserror",
  "tokio",
  "toml",
