@@ -396,7 +396,22 @@ readiness = { tcp_port = 5432 }
         /// builds a Session manager over it.
         async fn sessions(&mut self, timeout: Duration) -> Sessions {
             let handle = self.handle.take().expect("runtime handle");
-            handle.get().await.expect("fake runtime detects");
+            // Parallel tests spawn many fake-runtime children at once, so a
+            // single spawn can fail transiently (for example when the host is
+            // out of processes) even though the fake binary is known good.
+            // Retry detection a bounded number of times instead of turning
+            // that transient failure into a missing-runtime result.
+            let mut attempts = 0;
+            loop {
+                match handle.get().await {
+                    Ok(_) => break,
+                    Err(error) if attempts == 4 => panic!("fake runtime detects: {error:?}"),
+                    Err(_) => {
+                        attempts += 1;
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+            }
             self.fake.clear_trace().expect("clear trace");
             Sessions::with_readiness_timeout(handle, self.data.path().to_path_buf(), timeout)
         }
