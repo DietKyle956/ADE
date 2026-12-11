@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use tessik_protocol::{ServiceStatus, SessionId};
+use tessik_protocol::SessionId;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::task::JoinHandle;
 
@@ -64,29 +64,9 @@ pub(crate) struct EntryState {
     ///
     /// The roster is the single store: create seeds it; supervision publishes
     /// through [`Entry::publish`] and [`Entry::mark_failed`]; restart reseeds
-    /// and publishes through it directly while holding the lifecycle lock.
-    /// `end` still reads and writes it through the temporary compatibility
-    /// methods below, which ADE-34 replaces.
+    /// and publishes through it directly while holding the lifecycle lock, and
+    /// `end` closes it under that same lock.
     pub(crate) roster: Roster,
-}
-
-impl EntryState {
-    /// Returns a detached copy of the published Service records.
-    ///
-    /// Temporary compatibility surface for ADE-31: the only remaining reader
-    /// is `end`, and ADE-34 deletes this by moving `end` onto the Roster's
-    /// `close`.
-    pub(crate) fn published_services(&self) -> Vec<ServiceStatus> {
-        self.roster.snapshot().services
-    }
-
-    /// Replaces the published record named `status.name` with `status`.
-    ///
-    /// Temporary compatibility surface for ADE-31: the only remaining caller
-    /// is `end`; ADE-34 replaces this with the Roster's `close`.
-    pub(crate) fn replace_published(&mut self, status: ServiceStatus) {
-        self.roster.replace_published(status);
-    }
 }
 
 /// Where `exec` runs inside one Session.
