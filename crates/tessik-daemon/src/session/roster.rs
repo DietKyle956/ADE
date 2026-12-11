@@ -7,8 +7,8 @@
 //! live transition through [`Roster::publish`] and [`Roster::mark_failed`].
 //! Restart reseeds the named working record through [`Roster::reseed`] before
 //! touching the runtime, then publishes it through the same methods. `end`
-//! still writes its exited records through the entry compatibility calls until
-//! ADE-34 moves it onto the Roster.
+//! closes the Roster under the lifecycle lock, so a Service that failed stays
+//! failed and every other record becomes exited.
 //!
 //! It is synchronous: no awaits, no locks, no shared ownership. A Roster is
 //! owned by the Session entry and is reached only while the Session lifecycle
@@ -128,26 +128,6 @@ impl Roster {
         run.failed = true;
         run.last_error = Some(detail);
         self.publish(run)
-    }
-
-    /// Replaces the published record named `status.name` with `status` and
-    /// re-derives the Session state.
-    ///
-    /// Compatibility surface for `end`, its only remaining caller: `end`
-    /// writes its exited records back through this, and ADE-34 replaces that
-    /// call with [`close`].
-    ///
-    /// # Panics
-    ///
-    /// Panics when no record has that name: writing an unseeded record is an
-    /// internal invariant violation, not a recoverable condition.
-    ///
-    /// [`close`]: Roster::close
-    pub(crate) fn replace_published(&mut self, status: ServiceStatus) -> &ServiceStatus {
-        let index = self.index_of(&status.name);
-        self.records[index] = status;
-        self.state = derive_state(&self.records);
-        &self.records[index]
     }
 
     /// Ends every Service and the Session, returning the final snapshot.

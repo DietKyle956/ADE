@@ -25,11 +25,10 @@ mod readiness;
 mod registry;
 mod restart;
 // ADE-31 stores the Session's published records in the Roster and seeds them
-// from `create`; ADE-32 publishes supervision transitions through it, and
-// ADE-33 reseeds and publishes restart through it. The remaining dead
-// operations are `close`, which ADE-34 moves `end` onto, and `state`, which
-// the future `session.get` read path uses. Remove this allow when the last
-// caller lands.
+// from `create`; ADE-32 publishes supervision transitions through it, ADE-33
+// reseeds and publishes restart through it, and `end` now closes it. The only
+// remaining dead operation is `state`, which the future `session.get` read
+// path uses. Remove this allow when that read path lands.
 #[allow(dead_code)]
 mod roster;
 mod supervision;
@@ -42,8 +41,8 @@ use std::time::Duration;
 
 use serde_json::json;
 use tessik_protocol::{
-    INVALID_CONFIG, Outcome, RUNTIME_UNAVAILABLE, ServiceState, ServiceStatus, SessionCreateParams,
-    SessionData, SessionEndParams, SessionId, SessionState, ToolError, UNKNOWN_SESSION,
+    INVALID_CONFIG, Outcome, RUNTIME_UNAVAILABLE, ServiceStatus, SessionCreateParams, SessionData,
+    SessionEndParams, SessionId, SessionState, ToolError, UNKNOWN_SESSION,
 };
 
 use crate::config::{ServiceRole, load_workspace_config};
@@ -311,7 +310,7 @@ impl Sessions {
                 session_id,
                 Some(entry.workspace.clone()),
                 entry.name.clone(),
-                state.published_services(),
+                state.roster.snapshot().services,
             )),
             Phase::Provisioning | Phase::Live => {
                 // Mark ended and abort again under the lifecycle lock: `create`
@@ -324,15 +323,12 @@ impl Sessions {
                     teardown::teardown(&runtime, &mut state.resources).await;
                 }
                 state.phase = Phase::Ended;
-                let services = exited(&state.published_services());
-                for service in &services {
-                    state.replace_published(service.clone());
-                }
+                let snapshot = state.roster.close();
                 Outcome::ok(ended_data(
                     session_id,
                     Some(entry.workspace.clone()),
                     entry.name.clone(),
-                    services,
+                    snapshot.services,
                 ))
             }
         }
@@ -395,23 +391,6 @@ fn ended_data(
         state: SessionState::Ended,
         services,
     }
-}
-
-/// Returns copies of `services` with every Service reported as exited.
-///
-/// A Service the supervisor already marked failed stays failed: its exit was
-/// the reason it will never run again, and `end` reports the latest status.
-fn exited(services: &[ServiceStatus]) -> Vec<ServiceStatus> {
-    services
-        .iter()
-        .cloned()
-        .map(|mut service| {
-            if service.state != ServiceState::Failed {
-                service.state = ServiceState::Exited;
-            }
-            service
-        })
-        .collect()
 }
 
 #[cfg(test)]

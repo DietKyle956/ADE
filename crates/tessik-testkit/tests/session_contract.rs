@@ -50,6 +50,31 @@ ports = [3000]
 readiness = { tcp_port = 3000 }
 "#;
 
+/// Fixture Workspace declaring two Services whose published order differs from
+/// alphabetical order: the app Service precedes the backing Service.
+const ORDERED_FIXTURE: &str = r#"app_url = "http://127.0.0.1:3000"
+
+[setup]
+command = ["npm", "ci"]
+lockfiles = ["package-lock.json"]
+cache_dirs = ["/workspace/node_modules"]
+
+[[services]]
+name = "web"
+role = "app"
+command = ["npm", "run", "dev"]
+ports = [3000]
+readiness = { tcp_port = 3000 }
+
+[[services]]
+name = "db"
+role = "backing"
+image = "docker.io/library/postgres:16"
+command = ["postgres"]
+ports = [5432]
+readiness = { tcp_port = 5432 }
+"#;
+
 /// Lockfile contents whose setup result a Session may cache and reuse.
 const LOCKFILE_A: &str = "{\"name\": \"tessik-fixture\", \"lockfileVersion\": 3}\n";
 
@@ -139,6 +164,15 @@ fn fixture_workspace() -> Workspace {
     let workspace = Workspace::new().expect("Workspace should be created");
     workspace
         .write("tessik.toml", FIXTURE)
+        .expect("tessik.toml should be written");
+    workspace
+}
+
+/// Creates a Workspace carrying the ordered two-Service fixture `tessik.toml`.
+fn ordered_fixture_workspace() -> Workspace {
+    let workspace = Workspace::new().expect("Workspace should be created");
+    workspace
+        .write("tessik.toml", ORDERED_FIXTURE)
         .expect("tessik.toml should be written");
     workspace
 }
@@ -1076,6 +1110,83 @@ async fn failed_setup_does_not_complete_the_cache() {
         matches!(ended, Outcome::Ok { .. }),
         "the recovered Session should end cleanly, got {ended:?}"
     );
+
+    contract.shut_down().await;
+}
+
+#[tokio::test]
+async fn services_keep_declaration_order_from_create_through_end() {
+    let contract = Contract::spawn().await;
+    let workspace = ordered_fixture_workspace();
+
+    let outcome = contract.create(workspace.path(), None).await;
+    assert!(
+        matches!(outcome, Outcome::Ok { .. }),
+        "an ordered ready Session should be an ok envelope, got {outcome:?}"
+    );
+    let session = session_data(&outcome);
+    let names: Vec<&str> = session
+        .services
+        .iter()
+        .map(|service| service.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        ["web", "db"],
+        "published Services should keep their declaration order, not sort by name"
+    );
+
+    let web = service(&session, "web");
+    assert_eq!(
+        web.role,
+        ServiceRole::App,
+        "the first declared Service should publish as the app role"
+    );
+    assert_eq!(
+        web.state,
+        ServiceState::Ready,
+        "the app Service should be ready before create answers"
+    );
+    let db = service(&session, "db");
+    assert_eq!(
+        db.role,
+        ServiceRole::Backing,
+        "the second declared Service should publish as the backing role"
+    );
+    assert_eq!(
+        db.state,
+        ServiceState::Ready,
+        "the backing Service should be ready before create answers"
+    );
+
+    let ended = contract.end(session.session_id).await;
+    assert!(
+        matches!(ended, Outcome::Ok { .. }),
+        "session.end should answer ok, got {ended:?}"
+    );
+    let ended = session_data(&ended);
+    assert_eq!(
+        ended.state,
+        SessionState::Ended,
+        "end should report the terminal Session state"
+    );
+    let names: Vec<&str> = ended
+        .services
+        .iter()
+        .map(|service| service.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        ["web", "db"],
+        "ended Session data should keep the declaration order of its Services"
+    );
+    for name in ["web", "db"] {
+        assert_eq!(
+            service(&ended, name).state,
+            ServiceState::Exited,
+            "end should mark the {name} Service exited"
+        );
+    }
 
     contract.shut_down().await;
 }
