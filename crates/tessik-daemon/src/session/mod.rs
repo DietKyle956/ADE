@@ -25,9 +25,10 @@ mod readiness;
 mod registry;
 mod restart;
 // ADE-31 stores the Session's published records in the Roster and seeds them
-// from `create`; ADE-32 publishes supervision transitions through it. The
-// remaining dead operations (`reseed`, `close`, `state`) migrate out of
-// restart and teardown in ADE-33..ADE-34. Remove this allow when the last
+// from `create`; ADE-32 publishes supervision transitions through it, and
+// ADE-33 reseeds and publishes restart through it. The remaining dead
+// operations are `close`, which ADE-34 moves `end` onto, and `state`, which
+// the future `session.get` read path uses. Remove this allow when the last
 // caller lands.
 #[allow(dead_code)]
 mod roster;
