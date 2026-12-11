@@ -5,8 +5,10 @@
 //! and derives the Session state from the records in one place. `create` seeds
 //! it and builds its result from a snapshot, and supervision publishes every
 //! live transition through [`Roster::publish`] and [`Roster::mark_failed`].
-//! Restart still renders its own status and uses the entry compatibility calls
-//! until ADE-33..ADE-34 move it and `end` onto the Roster.
+//! Restart reseeds the named working record through [`Roster::reseed`] before
+//! touching the runtime, then publishes it through the same methods. `end`
+//! still writes its exited records through the entry compatibility calls until
+//! ADE-34 moves it onto the Roster.
 //!
 //! It is synchronous: no awaits, no locks, no shared ownership. A Roster is
 //! owned by the Session entry and is reached only while the Session lifecycle
@@ -131,19 +133,15 @@ impl Roster {
     /// Replaces the published record named `status.name` with `status` and
     /// re-derives the Session state.
     ///
-    /// Temporary compatibility surface for ADE-31: `service_restart` writes
-    /// its restarted record back through this, and ADE-33 replaces that use
-    /// with [`publish`] and [`mark_failed`]. `end` also writes its exited
-    /// records back through this, and ADE-34 replaces that use with
-    /// [`close`].
+    /// Compatibility surface for `end`, its only remaining caller: `end`
+    /// writes its exited records back through this, and ADE-34 replaces that
+    /// call with [`close`].
     ///
     /// # Panics
     ///
     /// Panics when no record has that name: writing an unseeded record is an
     /// internal invariant violation, not a recoverable condition.
     ///
-    /// [`publish`]: Roster::publish
-    /// [`mark_failed`]: Roster::mark_failed
     /// [`close`]: Roster::close
     pub(crate) fn replace_published(&mut self, status: ServiceStatus) -> &ServiceStatus {
         let index = self.index_of(&status.name);
@@ -249,7 +247,7 @@ fn derive_state(records: &[ServiceStatus]) -> SessionState {
 mod tests {
     use std::collections::BTreeMap;
 
-    use tessik_protocol::{ServiceRole as WireRole, ServiceState, SessionState};
+    use tessik_protocol::{ServiceRole as WireRole, ServiceState, ServiceStatus, SessionState};
 
     use crate::config::{ServiceConfig, ServiceRole as ConfigRole};
 
@@ -511,7 +509,7 @@ mod tests {
     }
 
     #[test]
-    fn rendering_matches_current_renderer_field_by_field() {
+    fn rendering_derives_every_field_from_the_working_record() {
         let mut ready = run("app");
         ready.role = WireRole::App;
         ready.ready = true;
@@ -534,36 +532,54 @@ mod tests {
         let mut roster = Roster::new();
         roster.seed(&runs);
 
-        for run in &runs {
-            let seeded = roster
-                .snapshot()
-                .services
-                .into_iter()
-                .find(|record| record.name == run.service.name)
-                .expect("seeded record");
-            assert_eq!(seeded.name, run.service.name);
-            assert_eq!(seeded.role, run.role);
-            assert_eq!(seeded.restart_count, run.restart_count);
-            assert_eq!(seeded.log_tail, run.log_tail);
-            assert_eq!(seeded, run.status());
+        // Seeding supersedes the ready Service's earlier failure, so its
+        // record carries no last error.
+        let seeded_app = ServiceStatus {
+            name: "app".to_owned(),
+            role: WireRole::App,
+            state: ServiceState::Ready,
+            endpoint: Some("http://127.0.0.1:32768".to_owned()),
+            restart_count: 3,
+            last_error: None,
+            log_tail: "ready tail".to_owned(),
+        };
+        let db = ServiceStatus {
+            name: "db".to_owned(),
+            role: WireRole::Backing,
+            state: ServiceState::Failed,
+            endpoint: None,
+            restart_count: 1,
+            last_error: Some("container exited with code 1".to_owned()),
+            log_tail: "failed tail".to_owned(),
+        };
+        let cache = ServiceStatus {
+            name: "cache".to_owned(),
+            role: WireRole::Backing,
+            state: ServiceState::Starting,
+            endpoint: None,
+            restart_count: 0,
+            last_error: None,
+            log_tail: "starting tail".to_owned(),
+        };
 
-            let observed_state = if run.ready {
-                ServiceState::Ready
-            } else if run.failed {
-                ServiceState::Failed
-            } else {
-                ServiceState::Starting
-            };
-            let expected =
-                run.status_with(observed_state, run.restart_count, run.last_error.clone());
-            let published = roster.publish(run).clone();
-            assert_eq!(published.endpoint, expected.endpoint);
-            assert_eq!(
-                published.last_error.is_some(),
-                expected.last_error.is_some()
-            );
-            assert_eq!(published, expected);
+        assert_eq!(
+            roster.snapshot().services,
+            vec![seeded_app.clone(), db.clone(), cache.clone()]
+        );
+
+        for run in &runs {
+            roster.publish(run);
         }
+
+        // Publishing preserves a ready Service's recorded failure, unlike
+        // seeding; the backing Services keep their seeded records.
+        let published_app = ServiceStatus {
+            last_error: Some("earlier probe timed out".to_owned()),
+            ..seeded_app
+        };
+        let after = roster.snapshot();
+        assert_eq!(after.services, vec![published_app, db, cache]);
+        assert_eq!(after.state, SessionState::Degraded);
     }
 
     #[test]

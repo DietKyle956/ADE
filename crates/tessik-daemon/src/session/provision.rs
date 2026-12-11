@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tessik_protocol::ServiceRole as WireRole;
-use tessik_protocol::{PROVISION_FAILED, SETUP_FAILED, ServiceState, ServiceStatus, SessionId};
+use tessik_protocol::{PROVISION_FAILED, SETUP_FAILED, SessionId};
 
 use crate::config::{
     ConfigError, ServiceConfig, ServiceRole as ConfigRole, WORKSPACE_MOUNT, WorkspaceConfig,
@@ -132,54 +132,6 @@ pub(crate) struct ServiceRun {
     /// Carried into the published status and preserved across a manual
     /// restart: a restarted Service keeps the count its supervisor observed.
     pub(crate) restart_count: u32,
-}
-
-impl ServiceRun {
-    /// Renders the Service status carried by a create or end result.
-    pub(crate) fn status(&self) -> ServiceStatus {
-        let state = if self.ready {
-            ServiceState::Ready
-        } else if self.failed {
-            ServiceState::Failed
-        } else {
-            ServiceState::Starting
-        };
-        let last_error = if self.ready {
-            None
-        } else {
-            self.last_error.clone()
-        };
-        self.status_with(state, self.restart_count, last_error)
-    }
-
-    /// Renders a status for a live transition with an explicitly supplied
-    /// state, restart count, and last error.
-    ///
-    /// The Service identity, endpoint, and log tail stay derived from this run.
-    /// [`status`] is its only caller: a manual restart still renders through
-    /// the working record until ADE-33 moves restart onto the Roster.
-    ///
-    /// [`status`]: ServiceRun::status
-    pub(crate) fn status_with(
-        &self,
-        state: ServiceState,
-        restart_count: u32,
-        last_error: Option<String>,
-    ) -> ServiceStatus {
-        let endpoint = self
-            .readiness_port
-            .and_then(|port| self.host_ports.get(&port).copied())
-            .map(|host| format!("http://127.0.0.1:{host}"));
-        ServiceStatus {
-            name: self.service.name.clone(),
-            role: self.role,
-            state,
-            endpoint,
-            restart_count,
-            last_error,
-            log_tail: self.log_tail.clone(),
-        }
-    }
 }
 
 /// Why provisioning stopped before a Session was live.

@@ -62,10 +62,11 @@ pub(crate) struct EntryState {
     pub(crate) plan: Plan,
     /// The Session's published Service records and derived state.
     ///
-    /// The roster is the single store: create seeds it, and supervision
-    /// publishes every live transition through [`Entry::publish`] and
-    /// [`Entry::mark_failed`]. Restart and `end` still read and write it
-    /// through the temporary compatibility methods below.
+    /// The roster is the single store: create seeds it; supervision publishes
+    /// through [`Entry::publish`] and [`Entry::mark_failed`]; restart reseeds
+    /// and publishes through it directly while holding the lifecycle lock.
+    /// `end` still reads and writes it through the temporary compatibility
+    /// methods below, which ADE-34 replaces.
     pub(crate) roster: Roster,
 }
 
@@ -73,31 +74,16 @@ impl EntryState {
     /// Returns a detached copy of the published Service records.
     ///
     /// Temporary compatibility surface for ADE-31: the only remaining reader
-    /// is `end`, which moves onto the Roster and deletes this in ADE-34.
+    /// is `end`, and ADE-34 deletes this by moving `end` onto the Roster's
+    /// `close`.
     pub(crate) fn published_services(&self) -> Vec<ServiceStatus> {
         self.roster.snapshot().services
     }
 
-    /// Returns a detached copy of the published record named `name`.
-    ///
-    /// Temporary compatibility surface for ADE-31: the only remaining reader
-    /// is `service_restart`, which moves onto the Roster and deletes this in
-    /// ADE-33.
-    pub(crate) fn published_service(&self, name: &str) -> Option<ServiceStatus> {
-        self.roster
-            .snapshot()
-            .services
-            .into_iter()
-            .find(|status| status.name == name)
-    }
-
     /// Replaces the published record named `status.name` with `status`.
     ///
-    /// Temporary compatibility surface for ADE-31: `service_restart` writes
-    /// its restarted record back through this, and ADE-33 replaces that use
-    /// with [`Entry::publish`] and [`Entry::mark_failed`]. `end` also writes
-    /// its exited records back through this, and ADE-34 replaces that use with
-    /// the Roster's `close`.
+    /// Temporary compatibility surface for ADE-31: the only remaining caller
+    /// is `end`; ADE-34 replaces this with the Roster's `close`.
     pub(crate) fn replace_published(&mut self, status: ServiceStatus) {
         self.roster.replace_published(status);
     }

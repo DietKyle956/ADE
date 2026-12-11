@@ -81,21 +81,17 @@ impl Sessions {
         // tasks watching every other Service keep running.
         entry.abort_supervisor(&params.service);
 
-        // Seed a fresh run from the stored configuration, carrying the state
-        // supervision published: the restart count survives, and the log tail
-        // is replaced by whatever the restarted container reports.
+        // Seed a fresh run from the stored configuration. Reseeding the Roster
+        // carries the published restart count and log tail into it, resets the
+        // log cursor, and marks the working record not ready before any
+        // runtime call.
         let mut run = state
             .plan
             .services(config)
             .into_iter()
             .find(|run| run.service.name == params.service)
             .expect("the named service is declared in the validated config");
-        if let Some(published) = state.published_service(&params.service) {
-            run.restart_count = published.restart_count;
-            run.log_tail = published.log_tail.clone();
-        }
-        run.log_seen = 0;
-        run.ready = false;
+        state.roster.reseed(&mut run);
 
         // Holds the cache that was committed before a changed key replaced it,
         // so any pre-readiness failure can roll the recorded key back.
@@ -128,7 +124,7 @@ impl Sessions {
                         // An unreadable lockfile leaves the Service failed and
                         // reports the same `invalid_config` shape as create.
                         let message = error.to_string();
-                        mark_failed(&mut state, &mut run, message.clone());
+                        state.roster.mark_failed(&mut run, message.clone());
                         return Outcome::error(ToolError::with_data(
                             INVALID_CONFIG,
                             message,
@@ -250,7 +246,7 @@ impl Sessions {
         .await;
         run.log_tail = logs::tail(&captured);
 
-        let status = publish(&mut state, &run);
+        let status = state.roster.publish(&run).clone();
         let ready = run.ready;
 
         // Install the replacement supervisor while the lifecycle lock is still
@@ -304,21 +300,6 @@ fn service_not_found(session_id: SessionId, service: &str) -> ToolError {
     )
 }
 
-/// Publishes the run's latest status and refreshes the Session state.
-fn publish(state: &mut EntryState, run: &ServiceRun) -> ServiceStatus {
-    let status = run.status();
-    state.replace_published(status.clone());
-    status
-}
-
-/// Marks the Service failed with `detail` and publishes it.
-fn mark_failed(state: &mut EntryState, run: &mut ServiceRun, detail: String) {
-    run.ready = false;
-    run.failed = true;
-    run.last_error = Some(detail);
-    publish(state, run);
-}
-
 /// Marks the Service failed and builds the domain error for `failure`.
 ///
 /// Every pre-readiness failure path reports through here so the published
@@ -336,7 +317,7 @@ fn failed(
     if let Some(previous) = previous {
         state.plan.cache = previous;
     }
-    mark_failed(state, run, failure.message());
+    state.roster.mark_failed(run, failure.message());
     Outcome::error(ToolError::with_data(
         failure.code(),
         failure.message(),
