@@ -16,7 +16,7 @@ use tokio::task::JoinHandle;
 
 use crate::config::WorkspaceConfig;
 
-use super::provision::Plan;
+use super::provision::{Plan, ServiceRun};
 use super::roster::Roster;
 
 /// Session-scoped runtime resources a Session created, recorded as each one
@@ -62,24 +62,27 @@ pub(crate) struct EntryState {
     pub(crate) plan: Plan,
     /// The Session's published Service records and derived state.
     ///
-    /// The roster is the single store: create seeds it and `end` reads and
-    /// writes it through the temporary compatibility methods below.
+    /// The roster is the single store: create seeds it, and supervision
+    /// publishes every live transition through [`Entry::publish`] and
+    /// [`Entry::mark_failed`]. Restart and `end` still read and write it
+    /// through the temporary compatibility methods below.
     pub(crate) roster: Roster,
 }
 
 impl EntryState {
     /// Returns a detached copy of the published Service records.
     ///
-    /// Temporary compatibility surface for ADE-31: ADE-32..ADE-34 move the
-    /// readers onto the Roster directly and delete this.
+    /// Temporary compatibility surface for ADE-31: the only remaining reader
+    /// is `end`, which moves onto the Roster and deletes this in ADE-34.
     pub(crate) fn published_services(&self) -> Vec<ServiceStatus> {
         self.roster.snapshot().services
     }
 
     /// Returns a detached copy of the published record named `name`.
     ///
-    /// Temporary compatibility surface for ADE-31: ADE-32..ADE-34 move the
-    /// readers onto the Roster directly and delete this.
+    /// Temporary compatibility surface for ADE-31: the only remaining reader
+    /// is `service_restart`, which moves onto the Roster and deletes this in
+    /// ADE-33.
     pub(crate) fn published_service(&self, name: &str) -> Option<ServiceStatus> {
         self.roster
             .snapshot()
@@ -90,9 +93,11 @@ impl EntryState {
 
     /// Replaces the published record named `status.name` with `status`.
     ///
-    /// Temporary compatibility surface for ADE-31: `end` writes its exited
-    /// records back through this. ADE-32..ADE-34 replace it with the Roster's
-    /// `publish` and `mark_failed`.
+    /// Temporary compatibility surface for ADE-31: `service_restart` writes
+    /// its restarted record back through this, and ADE-33 replaces that use
+    /// with [`Entry::publish`] and [`Entry::mark_failed`]. `end` also writes
+    /// its exited records back through this, and ADE-34 replaces that use with
+    /// the Roster's `close`.
     pub(crate) fn replace_published(&mut self, status: ServiceStatus) {
         self.roster.replace_published(status);
     }
@@ -169,6 +174,24 @@ impl Entry {
     /// down.
     pub(crate) async fn lock(&self) -> OwnedMutexGuard<EntryState> {
         Arc::clone(&self.state).lock_owned().await
+    }
+
+    /// Publishes a working run's observed status through the Roster.
+    ///
+    /// Acquires this Session's lifecycle lock once, calls the synchronous
+    /// Roster, and releases the guard before returning. Supervision never holds
+    /// the lock across a readiness probe, container inspection, or log capture.
+    pub(crate) async fn publish(&self, run: &ServiceRun) {
+        let mut state = self.lock().await;
+        state.roster.publish(run);
+    }
+
+    /// Marks one Service failed with `detail` and publishes its record.
+    ///
+    /// Same single-acquisition discipline as [`Entry::publish`].
+    pub(crate) async fn mark_failed(&self, run: &mut ServiceRun, detail: String) {
+        let mut state = self.lock().await;
+        state.roster.mark_failed(run, detail);
     }
 
     /// Marks the Session ended for the synchronous [`Registry::exists`] check.

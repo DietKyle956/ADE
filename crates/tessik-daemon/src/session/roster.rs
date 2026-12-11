@@ -3,9 +3,10 @@
 //! The Roster is the single renderer and the single derivation: it turns a
 //! working [`ServiceRun`] into the [`ServiceStatus`] a Session result carries,
 //! and derives the Session state from the records in one place. `create` seeds
-//! it and builds its result from a snapshot. Restart and supervision still
-//! render their own status from a working run, but read and publish through the
-//! entry's compatibility calls until ADE-32..ADE-34 move them onto the Roster.
+//! it and builds its result from a snapshot, and supervision publishes every
+//! live transition through [`Roster::publish`] and [`Roster::mark_failed`].
+//! Restart still renders its own status and uses the entry compatibility calls
+//! until ADE-33..ADE-34 move it and `end` onto the Roster.
 //!
 //! It is synchronous: no awaits, no locks, no shared ownership. A Roster is
 //! owned by the Session entry and is reached only while the Session lifecycle
@@ -130,9 +131,11 @@ impl Roster {
     /// Replaces the published record named `status.name` with `status` and
     /// re-derives the Session state.
     ///
-    /// Temporary compatibility surface for ADE-31: `end` writes its exited
-    /// records back through this while the writers migrate. ADE-32..ADE-34
-    /// replace it with [`publish`] and [`mark_failed`].
+    /// Temporary compatibility surface for ADE-31: `service_restart` writes
+    /// its restarted record back through this, and ADE-33 replaces that use
+    /// with [`publish`] and [`mark_failed`]. `end` also writes its exited
+    /// records back through this, and ADE-34 replaces that use with
+    /// [`close`].
     ///
     /// # Panics
     ///
@@ -141,6 +144,7 @@ impl Roster {
     ///
     /// [`publish`]: Roster::publish
     /// [`mark_failed`]: Roster::mark_failed
+    /// [`close`]: Roster::close
     pub(crate) fn replace_published(&mut self, status: ServiceStatus) -> &ServiceStatus {
         let index = self.index_of(&status.name);
         self.records[index] = status;
