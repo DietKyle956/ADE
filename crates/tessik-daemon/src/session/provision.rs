@@ -152,11 +152,14 @@ impl ServiceRun {
         self.status_with(state, self.restart_count, last_error)
     }
 
-    /// Renders a status for a live supervision transition.
+    /// Renders a status for a live transition with an explicitly supplied
+    /// state, restart count, and last error.
     ///
-    /// Supervision owns the observed state, restart count, and last error, so
-    /// it passes them in; the Service identity, endpoint, and log tail stay
-    /// derived from this run.
+    /// The Service identity, endpoint, and log tail stay derived from this run.
+    /// [`status`] is its only caller: a manual restart still renders through
+    /// the working record until ADE-33 moves restart onto the Roster.
+    ///
+    /// [`status`]: ServiceRun::status
     pub(crate) fn status_with(
         &self,
         state: ServiceState,

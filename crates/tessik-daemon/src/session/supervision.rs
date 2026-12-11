@@ -7,16 +7,17 @@
 //! configured threshold it is marked failed, its Session becomes degraded, and
 //! that Service's task stops restarting it.
 //!
-//! Supervisors never hold the Session's asynchronous lifecycle lock across an
-//! `.await`; they read [`Entry::is_ended`] to stop promptly after `session.end`
-//! and publish the latest status whenever they change a Service.
+//! Supervisors publish every transition through the Session Roster, which is
+//! the single renderer of Service status. A supervisor never holds the
+//! Session's asynchronous lifecycle lock across a readiness probe, container
+//! inspection, or log capture; each publish takes it once. Supervisors read
+//! [`Entry::is_ended`] to stop promptly after `session.end`.
 
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tessik_protocol::ServiceState;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
@@ -200,10 +201,7 @@ async fn supervise(
         .health_interval
         .unwrap_or(configured)
         .max(Duration::from_millis(1));
-    // A restarted Service keeps the count its previous supervisor published.
-    let mut restart_count: u32 = run.restart_count;
     let mut restarts: Vec<Instant> = Vec::new();
-    let mut last_error: Option<String> = run.last_error.clone();
 
     loop {
         sleep(interval).await;
@@ -226,23 +224,16 @@ async fn supervise(
                         Ok(()) => {
                             run.ready = true;
                             run.failed = false;
-                            publish(
-                                &entry,
-                                &run,
-                                ServiceState::Ready,
-                                restart_count,
-                                &last_error,
-                            )
-                            .await;
+                            entry.publish(&run).await;
                         }
-                        Err(detail) => last_error = Some(detail),
+                        Err(detail) => run.last_error = Some(detail),
                     }
                     continue;
                 }
                 match health_failure(&run).await {
                     None => continue,
                     Some(detail) => {
-                        last_error = Some(detail);
+                        run.last_error = Some(detail);
                         Trigger::Health
                     }
                 }
@@ -259,7 +250,7 @@ async fn supervise(
                 .await;
                 let tail = logs::tail(&captured);
                 run.log_tail = tail.clone();
-                last_error = Some(if tail.is_empty() {
+                run.last_error = Some(if tail.is_empty() {
                     format!("container exited with code {code}")
                 } else {
                     format!("container exited with code {code}: {tail}")
@@ -276,16 +267,8 @@ async fn supervise(
         let now = Instant::now();
         restarts.retain(|started| now.duration_since(*started) < settings.restart_window);
         if restarts.len() >= settings.restart_threshold {
-            run.ready = false;
-            run.failed = true;
-            publish(
-                &entry,
-                &run,
-                ServiceState::Failed,
-                restart_count,
-                &last_error,
-            )
-            .await;
+            let detail = run.last_error.clone().unwrap_or_default();
+            entry.mark_failed(&mut run, detail).await;
             return;
         }
 
@@ -306,48 +289,26 @@ async fn supervise(
         // Publish the restart before starting the container: an `end` that
         // lands while the start is still running must already observe the
         // crash and the incremented count rather than the status from create.
-        restart_count += 1;
-        run.restart_count = restart_count;
+        run.restart_count += 1;
         restarts.push(Instant::now());
         run.ready = false;
         run.failed = false;
-        publish(
-            &entry,
-            &run,
-            ServiceState::Starting,
-            restart_count,
-            &last_error,
-        )
-        .await;
+        entry.publish(&run).await;
         if entry.is_ended() {
             return;
         }
 
         if let Err(error) = runtime.start_container(&run.container).await {
-            run.failed = true;
-            last_error = Some(format!("restart failed: {error}"));
-            publish(
-                &entry,
-                &run,
-                ServiceState::Failed,
-                restart_count,
-                &last_error,
-            )
-            .await;
+            entry
+                .mark_failed(&mut run, format!("restart failed: {error}"))
+                .await;
             return;
         }
         run.host_ports = match runtime.inspect_container(&run.container).await {
             Ok(state) => state.ports,
             Err(_) => Default::default(),
         };
-        publish(
-            &entry,
-            &run,
-            ServiceState::Starting,
-            restart_count,
-            &last_error,
-        )
-        .await;
+        entry.publish(&run).await;
         if entry.is_ended() {
             return;
         }
@@ -359,45 +320,20 @@ async fn supervise(
         let now = Instant::now();
         restarts.retain(|started| now.duration_since(*started) < settings.restart_window);
         if restarts.len() >= settings.restart_threshold {
-            run.ready = false;
-            run.failed = true;
-            publish(
-                &entry,
-                &run,
-                ServiceState::Failed,
-                restart_count,
-                &last_error,
-            )
-            .await;
+            let detail = run.last_error.clone().unwrap_or_default();
+            entry.mark_failed(&mut run, detail).await;
             return;
         }
 
         match wait_ready(&runtime, &entry, &mut run, readiness_timeout).await {
             Readiness::Ready => {
                 run.ready = true;
-                publish(
-                    &entry,
-                    &run,
-                    ServiceState::Ready,
-                    restart_count,
-                    &last_error,
-                )
-                .await;
+                entry.publish(&run).await;
             }
             Readiness::Timeout | Readiness::Exited => {
                 // `wait_ready` records the failed probe on the run so the
                 // status names why the restarted Service is not ready yet.
-                if let Some(detail) = run.last_error.clone() {
-                    last_error = Some(detail);
-                }
-                publish(
-                    &entry,
-                    &run,
-                    ServiceState::Starting,
-                    restart_count,
-                    &last_error,
-                )
-                .await;
+                entry.publish(&run).await;
             }
             Readiness::Ended => return,
         }
@@ -414,6 +350,10 @@ fn backoff(previous_restarts: usize) -> Duration {
 }
 
 /// Polls a just-restarted Service until it is ready or `readiness_timeout` ends.
+///
+/// Failed probes record their detail on the run; a successful probe restores
+/// the error the run carried into the wait, so a recovered Service keeps the
+/// crash detail that preceded its recovery.
 async fn wait_ready(
     runtime: &Runtime,
     entry: &Entry,
@@ -422,12 +362,16 @@ async fn wait_ready(
 ) -> Readiness {
     let deadline = Instant::now() + readiness_timeout;
     let mut last_exit_check: Option<Instant> = None;
+    let previous_error = run.last_error.clone();
     loop {
         if entry.is_ended() {
             return Readiness::Ended;
         }
         match readiness::probe_run(run).await {
-            Ok(()) => return Readiness::Ready,
+            Ok(()) => {
+                run.last_error = previous_error;
+                return Readiness::Ready;
+            }
             Err(detail) => {
                 run.last_error = Some(detail);
                 // Inspecting spawns a runtime command, so a slow start polls
@@ -522,20 +466,4 @@ async fn http_status(host_port: u16, path: &str) -> Result<u16, String> {
         Ok(result) => result,
         Err(_) => Err(format!("timed out after {HEALTH_TIMEOUT:?}")),
     }
-}
-
-/// Publishes one Service's latest status and refreshes the Session state.
-///
-/// The registry lock is released before returning, so no await ever holds it.
-async fn publish(
-    entry: &Entry,
-    run: &ServiceRun,
-    state: ServiceState,
-    restart_count: u32,
-    last_error: &Option<String>,
-) {
-    let status = run.status_with(state, restart_count, last_error.clone());
-    let mut guard = entry.lock().await;
-    guard.replace_published(status);
-    drop(guard);
 }
