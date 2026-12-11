@@ -90,11 +90,7 @@ impl Sessions {
             .into_iter()
             .find(|run| run.service.name == params.service)
             .expect("the named service is declared in the validated config");
-        if let Some(published) = state
-            .services
-            .iter()
-            .find(|status| status.name == params.service)
-        {
+        if let Some(published) = state.published_service(&params.service) {
             run.restart_count = published.restart_count;
             run.log_tail = published.log_tail.clone();
         }
@@ -311,15 +307,7 @@ fn service_not_found(session_id: SessionId, service: &str) -> ToolError {
 /// Publishes the run's latest status and refreshes the Session state.
 fn publish(state: &mut EntryState, run: &ServiceRun) -> ServiceStatus {
     let status = run.status();
-    match state
-        .services
-        .iter()
-        .position(|existing| existing.name == status.name)
-    {
-        Some(index) => state.services[index] = status.clone(),
-        None => state.services.push(status.clone()),
-    }
-    state.session_state = supervision::session_state_of(&state.services);
+    state.replace_published(status.clone());
     status
 }
 
