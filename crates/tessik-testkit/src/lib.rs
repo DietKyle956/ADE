@@ -154,6 +154,34 @@ fn search_for_binary(name: &str) -> Result<PathBuf, TestkitError> {
     })
 }
 
+/// Runs a process, retrying briefly while its executable is still being
+/// written.
+///
+/// Linux reports `ETXTBSY` (`ErrorKind::ExecutableFileBusy`) when one test
+/// spawns while a test that forked concurrently still holds the write
+/// descriptor for a freshly copied executable. That descriptor closes when the
+/// other child execs, so a short bounded retry keeps parallel test binaries
+/// from turning the race into a failure.
+fn retrying<T>(mut run: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    /// Attempts made before the original error is returned.
+    const MAX_ATTEMPTS: u32 = 100;
+    /// Delay between attempts.
+    const RETRY_DELAY: Duration = Duration::from_millis(10);
+
+    let mut attempt = 0;
+    loop {
+        match run() {
+            Err(source)
+                if source.kind() == io::ErrorKind::ExecutableFileBusy && attempt < MAX_ATTEMPTS =>
+            {
+                attempt += 1;
+                std::thread::sleep(RETRY_DELAY);
+            }
+            result => return result,
+        }
+    }
+}
+
 /// A synchronous child process invocation with a cleared environment.
 ///
 /// Arguments, environment variables, and the program are accumulated on the
@@ -221,9 +249,7 @@ impl TestCommand {
         for (key, value) in &self.envs {
             command.env(key, value);
         }
-        command
-            .output()
-            .map_err(|source| TestkitError::Spawn { name, source })
+        retrying(|| command.output()).map_err(|source| TestkitError::Spawn { name, source })
     }
 
     /// Runs the process, failing with [`TestkitError::CommandTimeout`] if it
@@ -248,7 +274,7 @@ impl TestCommand {
             command.env(key, value);
         }
 
-        let mut child = command.spawn().map_err(|source| TestkitError::Spawn {
+        let mut child = retrying(|| command.spawn()).map_err(|source| TestkitError::Spawn {
             name: name.clone(),
             source,
         })?;
@@ -792,7 +818,7 @@ fn spawn_child(
         command.env(key, value);
     }
 
-    command.spawn().map_err(|source| TestkitError::Spawn {
+    retrying(|| command.spawn()).map_err(|source| TestkitError::Spawn {
         name: DAEMON_BINARY.to_owned(),
         source,
     })
