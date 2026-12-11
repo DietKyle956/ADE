@@ -10,13 +10,14 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use tessik_protocol::{ServiceStatus, SessionId, SessionState};
+use tessik_protocol::{ServiceStatus, SessionId};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::task::JoinHandle;
 
 use crate::config::WorkspaceConfig;
 
 use super::provision::Plan;
+use super::roster::Roster;
 
 /// Session-scoped runtime resources a Session created, recorded as each one
 /// appears.
@@ -53,21 +54,48 @@ pub(crate) struct EntryState {
     pub(crate) phase: Phase,
     /// Resources created so far.
     pub(crate) resources: Resources,
-    /// Service statuses, kept current by the background supervisors.
-    pub(crate) services: Vec<ServiceStatus>,
     /// Names and paths computed when the Session was created.
     ///
     /// Kept so a later `service_restart` can recreate one container with the
     /// same name, network, and cache volumes, and can replace the setup cache
     /// with the key the Workspace's lockfiles resolve to now.
     pub(crate) plan: Plan,
-    /// Session-wide state as last published by provisioning or supervision.
+    /// The Session's published Service records and derived state.
     ///
-    /// F3 exposes no read method (`session.get` is F4), so this stays in the
-    /// registry rather than on the wire after create: it keeps the live state
-    /// accurate for F4's read path, while F3 surfaces a supervision failure as
-    /// a `failed` Service in `session.end`.
-    pub(crate) session_state: SessionState,
+    /// The roster is the single store: create seeds it and `end` reads and
+    /// writes it through the temporary compatibility methods below.
+    pub(crate) roster: Roster,
+}
+
+impl EntryState {
+    /// Returns a detached copy of the published Service records.
+    ///
+    /// Temporary compatibility surface for ADE-31: ADE-32..ADE-34 move the
+    /// readers onto the Roster directly and delete this.
+    pub(crate) fn published_services(&self) -> Vec<ServiceStatus> {
+        self.roster.snapshot().services
+    }
+
+    /// Returns a detached copy of the published record named `name`.
+    ///
+    /// Temporary compatibility surface for ADE-31: ADE-32..ADE-34 move the
+    /// readers onto the Roster directly and delete this.
+    pub(crate) fn published_service(&self, name: &str) -> Option<ServiceStatus> {
+        self.roster
+            .snapshot()
+            .services
+            .into_iter()
+            .find(|status| status.name == name)
+    }
+
+    /// Replaces the published record named `status.name` with `status`.
+    ///
+    /// Temporary compatibility surface for ADE-31: `end` writes its exited
+    /// records back through this. ADE-32..ADE-34 replace it with the Roster's
+    /// `publish` and `mark_failed`.
+    pub(crate) fn replace_published(&mut self, status: ServiceStatus) {
+        self.roster.replace_published(status);
+    }
 }
 
 /// Where `exec` runs inside one Session.
@@ -113,11 +141,8 @@ impl Entry {
             state: Arc::new(AsyncMutex::new(EntryState {
                 phase: Phase::Provisioning,
                 resources: Resources::default(),
-                services: Vec::new(),
                 plan,
-                // A Session that has not published a live state is never
-                // reported as ready; the first result replaces this value.
-                session_state: SessionState::Degraded,
+                roster: Roster::new(),
             })),
             ended: AtomicBool::new(false),
             supervisors: Mutex::new(HashMap::new()),

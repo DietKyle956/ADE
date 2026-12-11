@@ -1,10 +1,11 @@
 //! The Session's published Service records and the state derived from them.
 //!
-//! The Roster is the single renderer: it turns a working [`ServiceRun`] into
-//! the [`ServiceStatus`] a Session result carries, and derives the Session
-//! state from the records in one place. Provisioning, restart, and supervision
-//! currently render and derive their own copies; they migrate here next, so
-//! the renderer and the derivation start out unified.
+//! The Roster is the single renderer and the single derivation: it turns a
+//! working [`ServiceRun`] into the [`ServiceStatus`] a Session result carries,
+//! and derives the Session state from the records in one place. `create` seeds
+//! it and builds its result from a snapshot. Restart and supervision still
+//! render their own status from a working run, but read and publish through the
+//! entry's compatibility calls until ADE-32..ADE-34 move them onto the Roster.
 //!
 //! It is synchronous: no awaits, no locks, no shared ownership. A Roster is
 //! owned by the Session entry and is reached only while the Session lifecycle
@@ -124,6 +125,27 @@ impl Roster {
         run.failed = true;
         run.last_error = Some(detail);
         self.publish(run)
+    }
+
+    /// Replaces the published record named `status.name` with `status` and
+    /// re-derives the Session state.
+    ///
+    /// Temporary compatibility surface for ADE-31: `end` writes its exited
+    /// records back through this while the writers migrate. ADE-32..ADE-34
+    /// replace it with [`publish`] and [`mark_failed`].
+    ///
+    /// # Panics
+    ///
+    /// Panics when no record has that name: writing an unseeded record is an
+    /// internal invariant violation, not a recoverable condition.
+    ///
+    /// [`publish`]: Roster::publish
+    /// [`mark_failed`]: Roster::mark_failed
+    pub(crate) fn replace_published(&mut self, status: ServiceStatus) -> &ServiceStatus {
+        let index = self.index_of(&status.name);
+        self.records[index] = status;
+        self.state = derive_state(&self.records);
+        &self.records[index]
     }
 
     /// Ends every Service and the Session, returning the final snapshot.

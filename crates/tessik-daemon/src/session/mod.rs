@@ -24,9 +24,10 @@ mod provision;
 mod readiness;
 mod registry;
 mod restart;
-// Introduced ahead of its callers: ADE-31 moves the published records into the
-// Roster and ADE-32..ADE-34 migrate the writers. Remove this allow when the
-// first caller lands.
+// ADE-31 stores the Session's published records in the Roster and seeds them
+// from `create`. The remaining Roster operations (`publish`, `mark_failed`,
+// `reseed`, `close`, `state`) migrate out of provisioning, restart, and
+// supervision in ADE-32..ADE-34. Remove this allow when the last caller lands.
 #[allow(dead_code)]
 mod roster;
 mod supervision;
@@ -240,23 +241,17 @@ impl Sessions {
                     run.log_tail = logs::tail(&captured);
                 }
 
-                let services: Vec<ServiceStatus> = runs.iter().map(|run| run.status()).collect();
-                let ready = runs.iter().all(|run| run.ready);
-                let session_state = if ready {
-                    SessionState::Ready
-                } else {
-                    SessionState::Degraded
-                };
+                state.roster.seed(&runs);
+                let snapshot = state.roster.snapshot();
+                let ready = snapshot.state == SessionState::Ready;
                 let data = SessionData {
                     session_id,
                     workspace: Some(params.workspace.clone()),
                     name: params.name.clone(),
-                    state: session_state,
-                    services,
+                    state: snapshot.state,
+                    services: snapshot.services,
                 };
                 state.phase = Phase::Live;
-                state.services = data.services.clone();
-                state.session_state = data.state;
                 drop(state);
 
                 let supervisors = supervision::spawn(
@@ -314,7 +309,7 @@ impl Sessions {
                 session_id,
                 Some(entry.workspace.clone()),
                 entry.name.clone(),
-                state.services.clone(),
+                state.published_services(),
             )),
             Phase::Provisioning | Phase::Live => {
                 // Mark ended and abort again under the lifecycle lock: `create`
@@ -327,8 +322,10 @@ impl Sessions {
                     teardown::teardown(&runtime, &mut state.resources).await;
                 }
                 state.phase = Phase::Ended;
-                let services = exited(&state.services);
-                state.services = services.clone();
+                let services = exited(&state.published_services());
+                for service in &services {
+                    state.replace_published(service.clone());
+                }
                 Outcome::ok(ended_data(
                     session_id,
                     Some(entry.workspace.clone()),
@@ -1085,6 +1082,12 @@ readiness = { tcp_port = 5432 }
                 .iter()
                 .all(|service| service.state == ServiceState::Exited)
         );
+        let names: Vec<&str> = first
+            .services
+            .iter()
+            .map(|service| service.name.as_str())
+            .collect();
+        assert_eq!(names, ["web", "db"]);
         assert!(!sessions.exists(&id));
 
         let second = match sessions.end(&SessionEndParams { session_id: id }).await {

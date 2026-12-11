@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tessik_protocol::{ServiceState, ServiceStatus, SessionState};
+use tessik_protocol::ServiceState;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
@@ -536,34 +536,6 @@ async fn publish(
 ) {
     let status = run.status_with(state, restart_count, last_error.clone());
     let mut guard = entry.lock().await;
-    match guard
-        .services
-        .iter()
-        .position(|existing| existing.name == status.name)
-    {
-        Some(index) => guard.services[index] = status,
-        None => guard.services.push(status),
-    }
-    let next = session_state_of(&guard.services);
-    if guard.session_state != next {
-        guard.session_state = next;
-    }
+    guard.replace_published(status);
     drop(guard);
-}
-
-/// Derives a Session's state from its Services.
-pub(crate) fn session_state_of(services: &[ServiceStatus]) -> SessionState {
-    if services
-        .iter()
-        .any(|service| service.state == ServiceState::Failed)
-    {
-        SessionState::Degraded
-    } else if services
-        .iter()
-        .all(|service| service.state == ServiceState::Ready)
-    {
-        SessionState::Ready
-    } else {
-        SessionState::Degraded
-    }
 }
