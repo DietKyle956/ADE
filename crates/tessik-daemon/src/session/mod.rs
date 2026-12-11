@@ -24,6 +24,11 @@ mod provision;
 mod readiness;
 mod registry;
 mod restart;
+// Introduced ahead of its callers: ADE-31 moves the published records into the
+// Roster and ADE-32..ADE-34 migrate the writers. Remove this allow when the
+// first caller lands.
+#[allow(dead_code)]
+mod roster;
 mod supervision;
 mod teardown;
 
