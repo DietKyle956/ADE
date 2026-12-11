@@ -162,20 +162,31 @@ fn search_for_binary(name: &str) -> Result<PathBuf, TestkitError> {
 /// descriptor for a freshly copied executable. That descriptor closes when the
 /// other child execs, so a short bounded retry keeps parallel test binaries
 /// from turning the race into a failure.
-fn retrying<T>(mut run: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    /// Attempts made before the original error is returned.
-    const MAX_ATTEMPTS: u32 = 100;
-    /// Delay between attempts.
-    const RETRY_DELAY: Duration = Duration::from_millis(10);
+fn retry_while_executable_busy<T>(run: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    retry_while_executable_busy_with(run, MAX_RETRIES, RETRY_DELAY)
+}
 
-    let mut attempt = 0;
+/// Retries allowed after the first attempt; the final attempt's error is
+/// returned.
+const MAX_RETRIES: u32 = 100;
+/// Delay between attempts while the executable is busy.
+const RETRY_DELAY: Duration = Duration::from_millis(10);
+
+/// Retries a busy executable with an explicit policy, so tests can exercise
+/// retries and exhaustion without waiting.
+fn retry_while_executable_busy_with<T>(
+    mut run: impl FnMut() -> io::Result<T>,
+    max_retries: u32,
+    retry_delay: Duration,
+) -> io::Result<T> {
+    let mut retries = 0;
     loop {
         match run() {
             Err(source)
-                if source.kind() == io::ErrorKind::ExecutableFileBusy && attempt < MAX_ATTEMPTS =>
+                if source.kind() == io::ErrorKind::ExecutableFileBusy && retries < max_retries =>
             {
-                attempt += 1;
-                std::thread::sleep(RETRY_DELAY);
+                retries += 1;
+                std::thread::sleep(retry_delay);
             }
             result => return result,
         }
@@ -249,7 +260,8 @@ impl TestCommand {
         for (key, value) in &self.envs {
             command.env(key, value);
         }
-        retrying(|| command.output()).map_err(|source| TestkitError::Spawn { name, source })
+        retry_while_executable_busy(|| command.output())
+            .map_err(|source| TestkitError::Spawn { name, source })
     }
 
     /// Runs the process, failing with [`TestkitError::CommandTimeout`] if it
@@ -274,9 +286,11 @@ impl TestCommand {
             command.env(key, value);
         }
 
-        let mut child = retrying(|| command.spawn()).map_err(|source| TestkitError::Spawn {
-            name: name.clone(),
-            source,
+        let mut child = retry_while_executable_busy(|| command.spawn()).map_err(|source| {
+            TestkitError::Spawn {
+                name: name.clone(),
+                source,
+            }
         })?;
 
         let started = Instant::now();
@@ -818,7 +832,7 @@ fn spawn_child(
         command.env(key, value);
     }
 
-    retrying(|| command.spawn()).map_err(|source| TestkitError::Spawn {
+    retry_while_executable_busy(|| command.spawn()).map_err(|source| TestkitError::Spawn {
         name: DAEMON_BINARY.to_owned(),
         source,
     })
@@ -906,5 +920,71 @@ pub(crate) async fn read_log(path: &Path) -> String {
     match tokio::fs::read_to_string(path).await {
         Ok(text) => text,
         Err(error) => format!("<failed to read log {}: {error}>", path.display()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::time::Duration;
+
+    use super::retry_while_executable_busy_with;
+
+    #[test]
+    fn a_busy_executable_is_retried_until_it_succeeds() {
+        let mut calls = 0;
+        let result = retry_while_executable_busy_with(
+            || {
+                calls += 1;
+                if calls < 3 {
+                    Err(io::Error::from(io::ErrorKind::ExecutableFileBusy))
+                } else {
+                    Ok(calls)
+                }
+            },
+            10,
+            Duration::ZERO,
+        );
+
+        assert_eq!(result.expect("third attempt succeeds"), 3);
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn other_errors_are_returned_without_retrying() {
+        let mut calls = 0;
+        let result = retry_while_executable_busy_with::<()>(
+            || {
+                calls += 1;
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            },
+            10,
+            Duration::ZERO,
+        );
+
+        assert_eq!(
+            result.expect_err("not found propagates").kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn a_persistently_busy_executable_exhausts_the_retries() {
+        let mut calls = 0;
+        let result = retry_while_executable_busy_with::<()>(
+            || {
+                calls += 1;
+                Err(io::Error::from(io::ErrorKind::ExecutableFileBusy))
+            },
+            2,
+            Duration::ZERO,
+        );
+
+        assert_eq!(
+            result.expect_err("last busy error is returned").kind(),
+            io::ErrorKind::ExecutableFileBusy
+        );
+        assert_eq!(calls, 3);
     }
 }
