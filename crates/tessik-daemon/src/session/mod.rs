@@ -24,9 +24,11 @@ mod provision;
 mod readiness;
 mod registry;
 mod restart;
-// Introduced ahead of its callers: ADE-31 moves the published records into the
-// Roster and ADE-32..ADE-34 migrate the writers. Remove this allow when the
-// first caller lands.
+// ADE-31 stores the Session's published records in the Roster and seeds them
+// from `create`; ADE-32 publishes supervision transitions through it, ADE-33
+// reseeds and publishes restart through it, and `end` now closes it. The only
+// remaining dead operation is `state`, which the future `session.get` read
+// path uses. Remove this allow when that read path lands.
 #[allow(dead_code)]
 mod roster;
 mod supervision;
@@ -39,8 +41,8 @@ use std::time::Duration;
 
 use serde_json::json;
 use tessik_protocol::{
-    INVALID_CONFIG, Outcome, RUNTIME_UNAVAILABLE, ServiceState, ServiceStatus, SessionCreateParams,
-    SessionData, SessionEndParams, SessionId, SessionState, ToolError, UNKNOWN_SESSION,
+    INVALID_CONFIG, Outcome, RUNTIME_UNAVAILABLE, ServiceStatus, SessionCreateParams, SessionData,
+    SessionEndParams, SessionId, SessionState, ToolError, UNKNOWN_SESSION,
 };
 
 use crate::config::{ServiceRole, load_workspace_config};
@@ -240,23 +242,17 @@ impl Sessions {
                     run.log_tail = logs::tail(&captured);
                 }
 
-                let services: Vec<ServiceStatus> = runs.iter().map(|run| run.status()).collect();
-                let ready = runs.iter().all(|run| run.ready);
-                let session_state = if ready {
-                    SessionState::Ready
-                } else {
-                    SessionState::Degraded
-                };
+                state.roster.seed(&runs);
+                let snapshot = state.roster.snapshot();
+                let ready = snapshot.state == SessionState::Ready;
                 let data = SessionData {
                     session_id,
                     workspace: Some(params.workspace.clone()),
                     name: params.name.clone(),
-                    state: session_state,
-                    services,
+                    state: snapshot.state,
+                    services: snapshot.services,
                 };
                 state.phase = Phase::Live;
-                state.services = data.services.clone();
-                state.session_state = data.state;
                 drop(state);
 
                 let supervisors = supervision::spawn(
@@ -314,7 +310,7 @@ impl Sessions {
                 session_id,
                 Some(entry.workspace.clone()),
                 entry.name.clone(),
-                state.services.clone(),
+                state.roster.snapshot().services,
             )),
             Phase::Provisioning | Phase::Live => {
                 // Mark ended and abort again under the lifecycle lock: `create`
@@ -327,13 +323,12 @@ impl Sessions {
                     teardown::teardown(&runtime, &mut state.resources).await;
                 }
                 state.phase = Phase::Ended;
-                let services = exited(&state.services);
-                state.services = services.clone();
+                let snapshot = state.roster.close();
                 Outcome::ok(ended_data(
                     session_id,
                     Some(entry.workspace.clone()),
                     entry.name.clone(),
-                    services,
+                    snapshot.services,
                 ))
             }
         }
@@ -396,23 +391,6 @@ fn ended_data(
         state: SessionState::Ended,
         services,
     }
-}
-
-/// Returns copies of `services` with every Service reported as exited.
-///
-/// A Service the supervisor already marked failed stays failed: its exit was
-/// the reason it will never run again, and `end` reports the latest status.
-fn exited(services: &[ServiceStatus]) -> Vec<ServiceStatus> {
-    services
-        .iter()
-        .cloned()
-        .map(|mut service| {
-            if service.state != ServiceState::Failed {
-                service.state = ServiceState::Exited;
-            }
-            service
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -1085,6 +1063,12 @@ readiness = { tcp_port = 5432 }
                 .iter()
                 .all(|service| service.state == ServiceState::Exited)
         );
+        let names: Vec<&str> = first
+            .services
+            .iter()
+            .map(|service| service.name.as_str())
+            .collect();
+        assert_eq!(names, ["web", "db"]);
         assert!(!sessions.exists(&id));
 
         let second = match sessions.end(&SessionEndParams { session_id: id }).await {

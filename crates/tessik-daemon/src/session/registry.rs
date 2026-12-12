@@ -10,13 +10,14 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use tessik_protocol::{ServiceStatus, SessionId, SessionState};
+use tessik_protocol::SessionId;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::task::JoinHandle;
 
 use crate::config::WorkspaceConfig;
 
-use super::provision::Plan;
+use super::provision::{Plan, ServiceRun};
+use super::roster::Roster;
 
 /// Session-scoped runtime resources a Session created, recorded as each one
 /// appears.
@@ -53,21 +54,19 @@ pub(crate) struct EntryState {
     pub(crate) phase: Phase,
     /// Resources created so far.
     pub(crate) resources: Resources,
-    /// Service statuses, kept current by the background supervisors.
-    pub(crate) services: Vec<ServiceStatus>,
     /// Names and paths computed when the Session was created.
     ///
     /// Kept so a later `service_restart` can recreate one container with the
     /// same name, network, and cache volumes, and can replace the setup cache
     /// with the key the Workspace's lockfiles resolve to now.
     pub(crate) plan: Plan,
-    /// Session-wide state as last published by provisioning or supervision.
+    /// The Session's published Service records and derived state.
     ///
-    /// F3 exposes no read method (`session.get` is F4), so this stays in the
-    /// registry rather than on the wire after create: it keeps the live state
-    /// accurate for F4's read path, while F3 surfaces a supervision failure as
-    /// a `failed` Service in `session.end`.
-    pub(crate) session_state: SessionState,
+    /// The roster is the single store: create seeds it; supervision publishes
+    /// through [`Entry::publish`] and [`Entry::mark_failed`]; restart reseeds
+    /// and publishes through it directly while holding the lifecycle lock, and
+    /// `end` closes it under that same lock.
+    pub(crate) roster: Roster,
 }
 
 /// Where `exec` runs inside one Session.
@@ -113,11 +112,8 @@ impl Entry {
             state: Arc::new(AsyncMutex::new(EntryState {
                 phase: Phase::Provisioning,
                 resources: Resources::default(),
-                services: Vec::new(),
                 plan,
-                // A Session that has not published a live state is never
-                // reported as ready; the first result replaces this value.
-                session_state: SessionState::Degraded,
+                roster: Roster::new(),
             })),
             ended: AtomicBool::new(false),
             supervisors: Mutex::new(HashMap::new()),
@@ -144,6 +140,24 @@ impl Entry {
     /// down.
     pub(crate) async fn lock(&self) -> OwnedMutexGuard<EntryState> {
         Arc::clone(&self.state).lock_owned().await
+    }
+
+    /// Publishes a working run's observed status through the Roster.
+    ///
+    /// Acquires this Session's lifecycle lock once, calls the synchronous
+    /// Roster, and releases the guard before returning. Supervision never holds
+    /// the lock across a readiness probe, container inspection, or log capture.
+    pub(crate) async fn publish(&self, run: &ServiceRun) {
+        let mut state = self.lock().await;
+        state.roster.publish(run);
+    }
+
+    /// Marks one Service failed with `detail` and publishes its record.
+    ///
+    /// Same single-acquisition discipline as [`Entry::publish`].
+    pub(crate) async fn mark_failed(&self, run: &mut ServiceRun, detail: String) {
+        let mut state = self.lock().await;
+        state.roster.mark_failed(run, detail);
     }
 
     /// Marks the Session ended for the synchronous [`Registry::exists`] check.
